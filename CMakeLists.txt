@@ -118,13 +118,18 @@ add_executable(hermes_ui MACOSX_BUNDLE
 if(APPLE)
   set_target_properties(hermes_ui PROPERTIES
     MACOSX_BUNDLE TRUE
-    MACOSX_BUNDLE_BUNDLE_NAME "Hermes"
+    MACOSX_BUNDLE_BUNDLE_NAME "Hermes UI"
     MACOSX_BUNDLE_BUNDLE_VERSION "1"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.nousresearch.hermes.ui"
     MACOSX_BUNDLE_INFO_PLIST
       "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
   )
+  # Declaring the icon as a bundle resource (instead of a POST_BUILD copy) is
+  # what makes CMake refresh it whenever the art changes; Info.plist names it.
+  set_source_files_properties(resources/Hermes.icns PROPERTIES
+    MACOSX_PACKAGE_LOCATION "Resources")
+  target_sources(hermes_ui PRIVATE resources/Hermes.icns)
 endif()
 
 target_include_directories(hermes_ui PRIVATE
@@ -167,6 +172,21 @@ if(APPLE)
       "${CMAKE_BINARY_DIR}/hermes_ui"
     COMMAND chmod +x "${CMAKE_BINARY_DIR}/hermes_ui"
     VERBATIM)
+
+  # `--target hermes_app` assembles a self-contained "Hermes UI.app" (Qt
+  # frameworks and plugins inside the bundle, ad-hoc signed);
+  # `--target hermes_app_install` also copies it to ~/Applications.
+  add_custom_target(hermes_app
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/package_macos_app.sh"
+    DEPENDS hermes_ui
+    COMMENT "Packaging dist/Hermes UI.app"
+    USES_TERMINAL)
+  add_custom_target(hermes_app_install
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/package_macos_app.sh"
+      --install
+    DEPENDS hermes_ui
+    COMMENT "Packaging and installing Hermes UI.app"
+    USES_TERMINAL)
 endif()
 
 

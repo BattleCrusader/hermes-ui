@@ -124,7 +124,7 @@ int RunWebSocketProbe(QApplication* app) {
 int main(int argc, char* argv[]) {
   QApplication app(argc, argv);
   QApplication::setApplicationName(QStringLiteral("HermesUI"));
-  QApplication::setApplicationDisplayName(QStringLiteral("Hermes"));
+  QApplication::setApplicationDisplayName(QStringLiteral("Hermes UI"));
 
   LoadBundledFonts();
   QFont app_font = QFontDatabase::systemFont(QFontDatabase::GeneralFont);

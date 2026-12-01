@@ -36,6 +36,20 @@ if(NOT EXISTS "${APP_BUNDLE}/Contents/MacOS/${executable}")
     "bundle executable is missing: ${APP_BUNDLE}/Contents/MacOS/${executable}")
 endif()
 
+execute_process(
+  COMMAND /usr/bin/plutil -extract CFBundleIconFile raw -o - "${plist}"
+  RESULT_VARIABLE result
+  OUTPUT_VARIABLE icon_file
+  OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "could not read CFBundleIconFile from ${plist}")
+endif()
+# A declared icon that is not in the bundle is the generic Finder icon again.
+if(NOT EXISTS "${APP_BUNDLE}/Contents/Resources/${icon_file}.icns")
+  message(FATAL_ERROR
+    "bundle icon is missing: ${APP_BUNDLE}/Contents/Resources/${icon_file}.icns")
+endif()
+
 if(NOT EXISTS "${LAUNCHER}")
   message(FATAL_ERROR "launcher is missing: ${LAUNCHER}")
 endif()

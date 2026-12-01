@@ -180,9 +180,26 @@ cmake --build build -j8
 
 On macOS the build produces `build/hermes_ui.app`; `build/hermes_ui` is a
 small launcher that runs the bundle executable. The bundle identity is what
-lets Notification Center register "Hermes" and show completion alerts. macOS
-asks for notification permission the first time the app posts one; allow it in
-System Settings → Notifications if the prompt was dismissed.
+lets Notification Center register "Hermes UI" and show completion alerts.
+macOS asks for notification permission the first time the app posts one; allow
+it in System Settings → Notifications if the prompt was dismissed.
+
+That bundle is a development artifact: it links Homebrew's Qt by absolute path
+and lives inside the build tree. To get a double-clickable app, package it:
+
+```bash
+./scripts/package_macos_app.sh                       # -> dist/Hermes UI.app
+./scripts/package_macos_app.sh --install             # -> ~/Applications
+./scripts/package_macos_app.sh --install --system    # -> /Applications
+```
+
+The script copies the bundle, embeds the Qt frameworks and plugins with
+`macdeployqt`, adds `resources/Hermes.icns`, re-signs it ad-hoc (so the bundle
+identifier, not the launching terminal, owns notifications) and refreshes the
+LaunchServices record so Finder and Spotlight pick up the icon. The same steps
+are available as `cmake --build build --target hermes_app` (or
+`hermes_app_install`). The app is named "Hermes UI" so it never collides with
+the Electron Hermes desktop client.
 
 Release is the shipping build. It gets `-O3`, thin LTO, `-funroll-loops` and
 host CPU tuning (`-mcpu=native` on Apple Silicon, `-march=native` on x86) when
