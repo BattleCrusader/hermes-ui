@@ -282,7 +282,14 @@ class MainWindow : public QWidget {
   int last_revision_ = -1;
   int last_unread_sum_ = -1;
   int last_attachment_serial_ = 0;
-  int last_slash_catalog_serial_ = -1;
+  // Keyed by profile name, not by a single counter: every worker numbers its
+  // catalog from 1, so a shared last-serial made the composer keep the previous
+  // profile's commands whenever the two serials matched.
+  QHash<QString, int> last_slash_catalog_serial_;
+  // Last `status_text` announced per profile name. A stop settles locally in
+  // the worker ("stopped"); the status bar's work timer vanishes with it, so
+  // the transition is announced once instead of passing silently.
+  QHash<QString, QString> last_status_text_;
   quint64 last_voice_transcript_serial_ = 0;
   quint64 last_notice_serial_ = 0;
   quint64 last_reaction_serial_ = 0;

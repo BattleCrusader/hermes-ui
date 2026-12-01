@@ -45,6 +45,12 @@ class InterruptRelay : public QObject {
   static constexpr qint64 kPendingLifetimeMs = 20000;
   static constexpr int kResumeDeadlineMs = 1200;
 
+ signals:
+  // The stop pair has left (or could not leave) the relay. The worker settles
+  // the chat on this so the transcript and composer stop looking busy even
+  // when the gateway never projects the interrupted turn's own settle.
+  void Stopped(const QString& session_id);
+
  public slots:
   void Start();
   void Shutdown();
@@ -84,6 +90,8 @@ class InterruptRelay : public QObject {
   void SendInterrupt(const QString& session_id, int execution_generation);
   void SendProcessStop(const QString& session_id);
   void Finish();
+  // Emit Stopped once per accepted request, from every way out of a stop.
+  void FinishWithSession(const QString& session_id);
 
   QString home_;
   QString profile_name_;

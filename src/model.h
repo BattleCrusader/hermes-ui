@@ -414,6 +414,11 @@ struct ProfileSnapshot {
   std::vector<SlashEntry> slash_commands;
   int slash_catalog_serial = 0;
   std::vector<ModelProvider> model_providers;
+  // Ticks on every finished catalog read, success or failure. The picker holds
+  // a refresh open on this serial so a slow or refused rebuild ends its
+  // "Refreshing…" state instead of spinning until the dialog is reopened.
+  int model_catalog_serial = 0;
+  QString model_catalog_error;
   SessionUsage usage;
   // Settings route: the full config record and its schema, loaded on demand
   // from GET /api/config and /api/config/schema. QJsonObject is implicitly

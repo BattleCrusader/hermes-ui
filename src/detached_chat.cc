@@ -73,7 +73,8 @@ void DetachedChatWindow::SetSnapshot(
     chat_view_->ClearRequest();
   }
   composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                             snapshot->model);
+                             snapshot->model, snapshot->model_catalog_serial,
+                             snapshot->model_catalog_error);
   composer_->SetReasoning(snapshot->reasoning_effort);
   composer_->SetUsage(snapshot->usage.context_used,
                       snapshot->usage.context_max);

@@ -10,10 +10,7 @@ namespace hermes::ui {
 
 QJsonObject BuildPromptSubmitParams(const QString& session_id,
                                     const QString& text, const QString& profile,
-                                    const QString& submission_id,
-                                    qint64 truncate_before_row_id,
-                                    bool confirm_empty_truncate,
-                                    bool confirm_deep_truncate, bool queued) {
+                                    const QString& submission_id, bool queued) {
   QJsonObject params;
   params.insert(QStringLiteral("session_id"), session_id);
   params.insert(QStringLiteral("text"), text);
@@ -23,17 +20,6 @@ QJsonObject BuildPromptSubmitParams(const QString& session_id,
   }
   if (!profile.isEmpty()) {
     params.insert(QStringLiteral("profile"), profile);
-  }
-  if (truncate_before_row_id > 0) {
-    params.insert(QStringLiteral("confirm_truncate"), true);
-    params.insert(QStringLiteral("truncate_before_row_id"),
-                  static_cast<double>(truncate_before_row_id));
-    if (confirm_empty_truncate) {
-      params.insert(QStringLiteral("confirm_empty_truncate"), true);
-    }
-    if (confirm_deep_truncate) {
-      params.insert(QStringLiteral("confirm_deep_truncate"), true);
-    }
   }
   return params;
 }

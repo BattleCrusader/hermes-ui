@@ -26,9 +26,12 @@ struct PromptOperation {
   // Model-facing text differs from what the transcript shows for generated
   // slash prompts (skills, /plan, /goal): submit `text`, render `display_text`.
   QString display_text;
-  qint64 truncate_before_row_id = 0;
-  bool confirm_empty_truncate = false;
-  bool confirm_deep_truncate = false;
+  qint64 rewind_before_row_id = 0;
+  // The `session.mutate operation="rewind"` this edit/regenerate sends before
+  // its prompt, plus the state that keeps a lost race from looping.
+  int rewind_request_id = -1;
+  bool rewind_done = false;
+  bool rewind_retried = false;
   bool queued = false;
   int execution_generation = -1;
   QStringList attachments;

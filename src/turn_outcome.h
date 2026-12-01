@@ -11,6 +11,31 @@
 
 namespace hermes::ui {
 
+// Event types that mean "this turn is producing right now". After a settled
+// Stop the cancelled claim's tail of them must be discarded; everything else
+// (`session.info`, `message.complete`, receipts) still has bookkeeping to do.
+inline bool IsLiveTurnEvent(const QString& type) {
+  return type == QStringLiteral("message.start") ||
+         type == QStringLiteral("message.delta") ||
+         type == QStringLiteral("message.interim") ||
+         type == QStringLiteral("reasoning.delta") ||
+         type == QStringLiteral("reasoning.available") ||
+         type.startsWith(QStringLiteral("tool."));
+}
+
+// Whether a live-turn frame belongs to the claim a settled Stop already
+// cancelled. The gateway stamps live frames with `execution_generation`; a
+// frame naming a newer claim is real work again (a queued admission the
+// gateway started), while one that names the cancelled claim - or names
+// nothing - must not resurrect the working pill.
+inline bool DropCancelledTurnFrame(bool stop_settled, int stop_generation,
+                                   bool has_generation, int generation) {
+  if (!stop_settled) {
+    return false;
+  }
+  return !has_generation || generation == stop_generation;
+}
+
 // A started admission is the gateway's durable claim that a turn still owns
 // work. It outranks a transient `session.info.running:false` (which can be a
 // between-phase projection while a goal/auto-continue followup is being
@@ -59,6 +84,11 @@ inline void ApplyRunningSnapshot(ProfileSnapshot* snapshot, bool running,
   }
   snapshot->running = false;
   snapshot->running_session_id.clear();
+  if (snapshot->status_text == QStringLiteral("stopped")) {
+    // A settled Stop is the last thing that happened to this chat; a later
+    // between-turn projection must not launder it back into "ready".
+    return;
+  }
   snapshot->status_text = snapshot->turn_failed
                               ? QStringLiteral("error")
                               : QStringLiteral("ready");

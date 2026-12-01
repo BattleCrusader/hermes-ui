@@ -48,6 +48,10 @@ constexpr int kComposerHistoryFetchLimit = 10000;
 // until the layout cache lands; the gateway still has the full history.
 constexpr int kRenderMessageLimit = 500;
 constexpr qint64 kPublishIntervalMs = 120;
+// How long a Stop waits for the gateway's own settlement before the worker ends
+// the turn locally. Long enough for the relay's interrupt + process.stop pair
+// to land, short enough that the composer never feels stuck.
+constexpr int kStopSettleDeadlineMs = 1500;
 
 QString Preview(const QString& text, int max_chars = 160) {
   QString flat = text;
@@ -306,6 +310,16 @@ void ProfileWorker::Start() {
           [this]() { FlushSessionCache(); });
   cache_timer_->start();
 
+  // A Stop is answered on screen by this worker, not by the gateway: the
+  // interrupt's own settlement frame can be late, dropped, or swallowed by a
+  // between-phase snapshot. Give the relay a moment to land first, then settle
+  // regardless so the composer is never stuck on its Stop button.
+  stop_settle_timer_ = new QTimer(this);
+  stop_settle_timer_->setSingleShot(true);
+  stop_settle_timer_->setInterval(kStopSettleDeadlineMs);
+  connect(stop_settle_timer_, &QTimer::timeout, this,
+          [this]() { SettleStop(stop_session_id_); });
+
   // Paint the last workspace before the gateway answers. The cached rows are
   // explicitly not `history_loaded_`, so the canonical REST page replaces
   // them as soon as it arrives instead of pinning stale content forever.
@@ -407,6 +421,15 @@ void ProfileWorker::AttachIfForeground() {
     session_id = state_.selected_session_id;
     need_history = !history_loaded_;
   }
+  // The catalog is per profile, not per session, so ask for it as soon as the
+  // profile is visible -- even before a conversation exists. It used to hang
+  // off the attach branch below, and `session.create` sets
+  // `attached_session_id_` itself, so a profile whose first session came from
+  // New Chat never requested its catalog and stayed on the built-in list
+  // (which has no /skills).
+  if (socket_ != nullptr && socket_->IsConnected() && !catalog_requested_) {
+    FetchSlashCatalog();
+  }
   if (session_id.isEmpty()) {
     return;
   }
@@ -415,13 +438,25 @@ void ProfileWorker::AttachIfForeground() {
   }
   if (socket_ != nullptr && socket_->IsConnected() &&
       attached_session_id_ != session_id) {
-    socket_->ResumeSession(session_id);
     attached_session_id_ = session_id;
-    if (!catalog_requested_) {
-      catalog_requested_ = true;
-      FetchSlashCatalog();
-    }
+    RequestResume(session_id);
   }
+}
+
+void ProfileWorker::RequestResume(const QString& stored_session_id) {
+  if (socket_ == nullptr || stored_session_id.isEmpty()) {
+    return;
+  }
+  const int id = socket_->ResumeSession(stored_session_id);
+  if (id < 0) {
+    return;
+  }
+  // Remember which stored id this answer is about. `session.resume` is the one
+  // request that re-keys a conversation (compaction hands it a fresh runtime
+  // id), so without this the answer cannot be tied back to the sidebar row and
+  // the worker keeps every later session-scoped RPC on the dead stored id.
+  pending_resume_id_ = id;
+  pending_resume_session_ = stored_session_id;
 }
 
 void ProfileWorker::SelectSession(const QString& session_id) {
@@ -449,6 +484,14 @@ void ProfileWorker::SelectSession(const QString& session_id) {
     }
     const bool switched = state_.selected_session_id != session_id;
     state_.selected_session_id = session_id;
+    // A stop belongs to the chat it was pressed in; the new selection carries
+    // its own claim state.
+    stop_settled_ = false;
+    stop_pending_ = false;
+    stop_generation_ = -1;
+    if (stop_settle_timer_ != nullptr) {
+      stop_settle_timer_->stop();
+    }
     if (switched) {
       // A generation belongs to one session. Carrying it across a switch would
       // make Stop target a claim that is not on screen. Reselecting the same
@@ -500,16 +543,16 @@ void ProfileWorker::SelectSession(const QString& session_id) {
 }
 
 void ProfileWorker::SendPrompt(const QString& text) {
-  SendPromptInternal(text, 0, false, false);
+  SendPromptInternal(text, 0);
 }
 
 void ProfileWorker::SendPromptWithCallback(const QString& text,
                                            SteerCallback done) {
-  SendPromptInternal(text, 0, false, false, {}, false, std::move(done));
+  SendPromptInternal(text, 0, {}, false, std::move(done));
 }
 
 void ProfileWorker::QueuePrompt(const QString& text) {
-  SendPromptInternal(text, 0, false, false, {}, true);
+  SendPromptInternal(text, 0, {}, true);
 }
 
 void ProfileWorker::TrackBackgroundPrompt(const QString& task_id,
@@ -531,29 +574,22 @@ void ProfileWorker::TrackBackgroundPrompt(const QString& task_id,
 
 void ProfileWorker::SendPromptWithAttachments(const QString& text,
                                               const QStringList& attachments) {
-  SendPromptInternal(text, 0, false, false, attachments);
+  SendPromptInternal(text, 0, attachments);
 }
 
 void ProfileWorker::SendPromptAt(const QString& text,
-                                 qint64 truncate_before_row_id,
-                                 bool confirm_empty_truncate,
-                                 bool confirm_deep_truncate) {
-  SendPromptInternal(text, truncate_before_row_id, confirm_empty_truncate,
-                     confirm_deep_truncate);
+                                 qint64 rewind_before_row_id) {
+  SendPromptInternal(text, rewind_before_row_id);
 }
 
 void ProfileWorker::SendPromptAtWithAttachments(
-    const QString& text, qint64 truncate_before_row_id,
-    bool confirm_empty_truncate, bool confirm_deep_truncate,
+    const QString& text, qint64 rewind_before_row_id,
     const QStringList& attachments) {
-  SendPromptInternal(text, truncate_before_row_id, confirm_empty_truncate,
-                     confirm_deep_truncate, attachments);
+  SendPromptInternal(text, rewind_before_row_id, attachments);
 }
 
 void ProfileWorker::SendPromptInternal(const QString& text,
-                                       qint64 truncate_before_row_id,
-                                       bool confirm_empty_truncate,
-                                       bool confirm_deep_truncate,
+                                       qint64 rewind_before_row_id,
                                        const QStringList& attachments,
                                        bool queued, SteerCallback done,
                                        bool after_active,
@@ -581,7 +617,7 @@ void ProfileWorker::SendPromptInternal(const QString& text,
       // New chat was pressed but the create ACK has not landed yet. Hold the
       // prompt so it can never be sent to the previous session; an edit has no
       // row to target in the new session yet, so report that instead.
-      if (truncate_before_row_id > 0) {
+      if (rewind_before_row_id > 0) {
         missing_session = true;
       } else {
         defer = true;
@@ -591,7 +627,7 @@ void ProfileWorker::SendPromptInternal(const QString& text,
       if (session_id.isEmpty()) {
         // A rewind without a session is an error; otherwise hold ordinary
         // prompts until NewSession's ACK arrives.
-        if (truncate_before_row_id > 0) {
+        if (rewind_before_row_id > 0) {
           missing_session = true;
         } else {
           defer = true;
@@ -600,12 +636,12 @@ void ProfileWorker::SendPromptInternal(const QString& text,
       }
     }
     if (!defer && !missing_session) {
-      if (truncate_before_row_id > 0) {
+      if (rewind_before_row_id > 0) {
         auto target = std::find_if(
             state_.messages.begin(), state_.messages.end(),
-            [truncate_before_row_id](const ChatMessage& message) {
+            [rewind_before_row_id](const ChatMessage& message) {
               return message.role == MessageRole::kUser &&
-                     message.row_id == truncate_before_row_id;
+                     message.row_id == rewind_before_row_id;
             });
         if (target != state_.messages.end()) {
           state_.messages.erase(target, state_.messages.end());
@@ -621,6 +657,10 @@ void ProfileWorker::SendPromptInternal(const QString& text,
           message.blocks = ParseMarkdown(visible);
           state_.messages.push_back(std::move(message));
         }
+        // The user is starting a new turn on this chat; whatever they
+        // cancelled before is no longer the latest word on screen.
+        stop_settled_ = false;
+        stop_pending_ = false;
         BeginTurn(&state_, visible);
         NoteTurnStartedLocked(session_id, visible);
         foreground_ = true;
@@ -653,9 +693,7 @@ void ProfileWorker::SendPromptInternal(const QString& text,
   operation.session_id = session_id;
   operation.text = trimmed;
   operation.display_text = visible;
-  operation.truncate_before_row_id = truncate_before_row_id;
-  operation.confirm_empty_truncate = confirm_empty_truncate;
-  operation.confirm_deep_truncate = confirm_deep_truncate;
+  operation.rewind_before_row_id = rewind_before_row_id;
   operation.queued = queued;
   operation.attachments = attachments;
   operation.user_row_already_appended = user_row_already_appended;
@@ -803,26 +841,52 @@ void ProfileWorker::SubmitActivePromptOperation() {
     return;
   }
 
-  qInfo("send session=%.12s chars=%lld truncate_row=%lld queued=%d",
+  if (operation->rewind_before_row_id > 0 && !operation->rewind_done) {
+    // The cut travels first: a prompt submitted beside a retired truncation
+    // parameter set would be refused, and submitting before the rewind would
+    // stack the new turn on the history it was meant to replace.
+    StartActivePromptRewind();
+    return;
+  }
+  qInfo("send session=%.12s chars=%lld rewind_row=%lld queued=%d",
         qUtf8Printable(operation->session_id),
         static_cast<qint64>(operation->text.size()),
-        operation->truncate_before_row_id, operation->queued ? 1 : 0);
-  int id = -1;
-  if (operation->truncate_before_row_id > 0) {
-    id = socket_->SendPromptAt(operation->session_id, operation->text,
-                               operation->truncate_before_row_id,
-                               operation->confirm_empty_truncate,
-                               operation->confirm_deep_truncate);
-  } else {
-    id = socket_->SendPrompt(operation->session_id, operation->text,
-                             operation->queued);
-  }
+        operation->rewind_before_row_id, operation->queued ? 1 : 0);
+  const int id = socket_->SendPrompt(operation->session_id, operation->text,
+                                     operation->queued);
   if (id < 0) {
     FailActivePromptOperation(QStringLiteral("Could not submit the prompt"),
                               !operation->queued);
     return;
   }
   operation->request_id = id;
+}
+
+void ProfileWorker::StartActivePromptRewind() {
+  PromptOperation* operation = prompt_operations_.Active();
+  if (operation == nullptr) {
+    return;
+  }
+  int revision = 0;
+  int generation = -1;
+  if (socket_ == nullptr || !socket_->IsConnected() ||
+      !FetchMutationFence(operation->session_id, &revision, &generation)) {
+    FailActivePromptOperation(
+        QStringLiteral("Could not rewind the chat to your message"), true);
+    return;
+  }
+  const int id = socket_->RewindSession(operation->session_id,
+                                        operation->rewind_before_row_id,
+                                        revision, generation);
+  if (id < 0) {
+    FailActivePromptOperation(
+        QStringLiteral("Could not rewind the chat to your message"), true);
+    return;
+  }
+  operation->rewind_request_id = id;
+  qInfo("rewind profile=%s row=%lld revision=%d generation=%d",
+        qUtf8Printable(name_), operation->rewind_before_row_id, revision,
+        generation);
 }
 
 void ProfileWorker::FailActivePromptOperation(const QString& error,
@@ -904,8 +968,7 @@ bool ProfileWorker::HandleActivePromptResponse(int id,
       Note(
           QStringLiteral("Steer: the turn had already finished, so the text "
                          "was sent as a new prompt"));
-      SendPromptInternal(text, 0, false, false, {}, false, {}, true,
-                         bubble_present);
+      SendPromptInternal(text, 0, {}, false, {}, true, bubble_present);
       qInfo("steer fallback profile=%s status=%s delivered=%d",
             qUtf8Printable(name_), qUtf8Printable(status), delivered ? 1 : 0);
       finish(true, QStringLiteral("sent as a new prompt"));
@@ -985,6 +1048,46 @@ bool ProfileWorker::HandleActivePromptResponse(int id,
     return true;
   }
 
+  if (operation->rewind_request_id >= 0 && id == operation->rewind_request_id) {
+    operation->rewind_request_id = -1;
+    const QString session_id = operation->session_id;
+    if (!error.isEmpty()) {
+      // A lost race names the counters that won. Re-aim once against them
+      // rather than leaving the edit unsent.
+      const QJsonObject data = result.value(QStringLiteral("data")).toObject();
+      if (!operation->rewind_retried &&
+          (error.contains(QStringLiteral("revision_conflict")) ||
+           error.contains(QStringLiteral("stale_generation"))) &&
+          data.contains(QStringLiteral("revision"))) {
+        operation->rewind_retried = true;
+        const int revision = data.value(QStringLiteral("revision")).toInt();
+        const int generation =
+            data.value(QStringLiteral("execution_generation")).toInt(-1);
+        const int retry = socket_ == nullptr
+                              ? -1
+                              : socket_->RewindSession(
+                                    session_id, operation->rewind_before_row_id,
+                                    revision, generation);
+        if (retry >= 0) {
+          operation->rewind_request_id = retry;
+          qInfo("rewind retry profile=%s revision=%d generation=%d",
+                qUtf8Printable(name_), revision, generation);
+          return true;
+        }
+      }
+      FailActivePromptOperation(error, !operation->queued);
+      // The optimistic cut already erased rows the gateway still holds; load
+      // them back so the transcript matches the session again.
+      FetchMessages(session_id);
+      return true;
+    }
+    operation->rewind_done = true;
+    qInfo("rewound profile=%s row=%lld", qUtf8Printable(name_),
+          operation->rewind_before_row_id);
+    SubmitActivePromptOperation();
+    return true;
+  }
+
   if (id != operation->request_id) {
     return false;
   }
@@ -1036,8 +1139,8 @@ void ProfileWorker::FlushDeferredPrompts() {
       }
       continue;
     }
-    SendPromptInternal(prompt.text, 0, false, false, prompt.attachments,
-                       prompt.queued, std::move(prompt.done), false, false,
+    SendPromptInternal(prompt.text, 0, prompt.attachments, prompt.queued,
+                       std::move(prompt.done), false, false,
                        prompt.display_text);
   }
 }
@@ -1069,7 +1172,18 @@ void ProfileWorker::NewSessionInDir(const QString& cwd,
   }
   pending_create_project_id_ = project_id;
   pending_create_cwd_ = cwd;
-  pending_create_id_ = socket_->CreateSession(QString(), cwd);
+  // A model picked in the fresh-chat composer has no session to be applied to
+  // yet, and the create is the only request that can carry it: without it the
+  // first turn runs on the profile default while the composer shows the pick.
+  QString pinned_provider;
+  QString pinned_model;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pinned_provider = pinned_provider_;
+    pinned_model = pinned_model_;
+  }
+  pending_create_id_ =
+      socket_->CreateSession(QString(), cwd, pinned_provider, pinned_model);
   if (pending_create_id_ < 0) {
     pending_create_project_id_.clear();
     pending_create_cwd_.clear();
@@ -1082,12 +1196,36 @@ void ProfileWorker::NewSessionInDir(const QString& cwd,
   PublishLocked();
 }
 
+void ProfileWorker::NoteStopRequested(const QString& session_id) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!session_id.isEmpty() && !state_.selected_session_id.isEmpty() &&
+        session_id != state_.selected_session_id) {
+      return;
+    }
+    state_.status_text = QStringLiteral("stopping");
+    note_stop_pending_locked();
+    PublishLocked();
+  }
+}
+
+void ProfileWorker::note_stop_pending_locked() {
+  stop_session_id_ = state_.selected_session_id;
+  stop_generation_ = execution_generation_;
+  stop_pending_ = true;
+  stop_settled_ = false;
+  if (stop_settle_timer_ != nullptr) {
+    stop_settle_timer_->start();
+  }
+}
+
 void ProfileWorker::Interrupt() {
   QString session_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     session_id = state_.selected_session_id;
     state_.status_text = QStringLiteral("stopping");
+    note_stop_pending_locked();
     PublishLocked();
   }
   if (!session_id.isEmpty() && socket_ != nullptr && socket_->IsConnected()) {
@@ -1107,6 +1245,7 @@ void ProfileWorker::Stop() {
     session_id = state_.selected_session_id;
     generation = execution_generation_;
     state_.status_text = QStringLiteral("stopping");
+    note_stop_pending_locked();
     PublishLocked();
   }
   if (session_id.isEmpty() || socket_ == nullptr || !socket_->IsConnected()) {
@@ -1120,6 +1259,82 @@ void ProfileWorker::Stop() {
       pending_interrupts_.insert(request_id);
     }
   }
+}
+
+void ProfileWorker::SettleStop(const QString& session_id) {
+  if (shutting_down_) {
+    return;
+  }
+  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+  int settled_generation = -1;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_settle_timer_ != nullptr) {
+      stop_settle_timer_->stop();
+    }
+    if (stop_settled_) {
+      return;
+    }
+    if (!std::exchange(stop_pending_, false)) {
+      // The user started a new turn (or switched chats) after the stop: this
+      // late answer is about work they already moved on from.
+      return;
+    }
+    if (!session_id.isEmpty() && !state_.selected_session_id.isEmpty() &&
+        session_id != state_.selected_session_id) {
+      // The user moved to another chat. Its own events settle it; settling
+      // here would blank the running claim of a chat that never stopped.
+      return;
+    }
+    if (!state_.running && state_.status_text != QStringLiteral("stopping")) {
+      // The turn ended between the click and this answer: nothing to cancel.
+      return;
+    }
+    // The claim may belong to a chat running in the background while the user
+    // watches another. Stopping that chat must not blank the background turn's
+    // row, so only the on-screen claim is cancelled here.
+    const bool claim_on_screen =
+        state_.running_session_id.isEmpty() ||
+        state_.running_session_id == state_.selected_session_id;
+    for (ChatMessage& message : state_.messages) {
+      message.streaming = false;
+      message.reasoning_streaming = false;
+    }
+    if (claim_on_screen) {
+      // A `started` admission for this chat was the claim the stop cancelled.
+      // It is terminal on the gateway from here on, and keeping the row would
+      // let the next between-phase snapshot re-arm `running`.
+      state_.pending_admissions.erase(
+          std::remove_if(state_.pending_admissions.begin(),
+                         state_.pending_admissions.end(),
+                         [](const PendingAdmission& admission) {
+                           return admission.status ==
+                                      QStringLiteral("started") &&
+                                  !admission.steering;
+                         }),
+          state_.pending_admissions.end());
+      state_.running = false;
+      state_.running_session_id.clear();
+      state_.requests.clear();
+      admission_id_.clear();
+      admission_status_.clear();
+      pending_receipt_id_ = -1;
+      // Nothing may steer/interrupt the claim that just ended.
+      execution_generation_ = -1;
+    }
+    state_.status_text = QStringLiteral("stopped");
+    // The user cancelled: an interrupted turn is not a failure to report.
+    state_.turn_failed = false;
+    state_.turn_error_text.clear();
+    state_.error_text.clear();
+    stop_settled_ = true;
+    settled_generation = stop_generation_;
+    last_event_ms_ = now;
+    PublishLocked();
+  }
+  qInfo("stop settled profile=%s session=%.12s generation=%d",
+        qUtf8Printable(name_), qUtf8Printable(session_id),
+        settled_generation);
 }
 
 void ProfileWorker::Refresh() {
@@ -1154,7 +1369,7 @@ void ProfileWorker::Refresh() {
     // re-delivers the event ring and reports `running`/pending so the spinner
     // and queued rows converge even if the old subscription went silent.
     if (socket_ != nullptr && socket_->IsConnected()) {
-      socket_->ResumeSession(selected);
+      RequestResume(selected);
       attached_session_id_ = selected;
     }
   }
@@ -1235,6 +1450,14 @@ void ProfileWorker::FetchSessions(bool full) {
   const bool hydrate_all = full || foreground_;
   const int page_limit =
       hydrate_all ? kSessionFetchLimit : kSessionFetchPageSize;
+  // The paged reads below spin a nested event loop, so a queued
+  // `SelectSession` can land while this list is loading. Remember which chat
+  // this fetch answered for so the apply block cannot overrule a newer pick.
+  QString selection_at_entry;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    selection_at_entry = state_.selected_session_id;
+  }
 
   const auto parse_rows = [](const QJsonArray& rows) {
     std::vector<SessionSummary> parsed;
@@ -1371,7 +1594,18 @@ void ProfileWorker::FetchSessions(bool full) {
         break;
       }
     }
-    if (!selected_exists) {
+    // A pick made while the list was in flight already drives its own
+    // transcript fetch; falling back to the newest row here would replace the
+    // chat the reader just chose with someone else's conversation.
+    const bool selection_moved =
+        state_.selected_session_id != selection_at_entry;
+    // This list is paged and source-filtered, so a chat reading fine on screen
+    // can be absent from it (a background/kanban session, an older chat past
+    // the window, a row committed after the page was read). Keep the open chat
+    // instead of teleporting the reader into the newest one.
+    const bool selection_on_screen =
+        history_loaded_ || !state_.messages.empty() || state_.running;
+    if (!selected_exists && !selection_moved && !selection_on_screen) {
       state_.selected_session_id =
           state_.sessions.empty() ? QString() : state_.sessions.front().id;
       state_.messages.clear();
@@ -1381,7 +1615,7 @@ void ProfileWorker::FetchSessions(bool full) {
       // SQLite read (no agent build, no socket resume), so the first profile
       // pick paints history immediately instead of waiting on the network.
       fetch_session_id = state_.selected_session_id;
-    } else if (!history_loaded_) {
+    } else if (!history_loaded_ && !selection_moved) {
       // The selected session came from the on-disk cache. Refresh it now even
       // if the websocket has not connected yet.
       fetch_session_id = state_.selected_session_id;
@@ -1394,8 +1628,10 @@ void ProfileWorker::FetchSessions(bool full) {
         continue;
       }
       if (pinned_selection && session.model == pinned_model_ &&
-          session.provider == pinned_provider_) {
-        // The backend caught up with the pick; stop overriding its rows.
+          (session.provider.isEmpty() ||
+           session.provider == pinned_provider_)) {
+        // The backend caught up with the pick; stop overriding its rows. A row
+        // that does not project a provider cannot disagree about one.
         pinned_session_id_.clear();
         pinned_provider_.clear();
         pinned_model_.clear();
@@ -1406,7 +1642,9 @@ void ProfileWorker::FetchSessions(bool full) {
         state_.provider = pinned_provider_;
       } else {
         state_.model = session.model;
-        state_.provider = session.provider;
+        if (!session.provider.isEmpty()) {
+          state_.provider = session.provider;
+        }
       }
       state_.reasoning_effort = session.reasoning_effort.isEmpty()
                                     ? QStringLiteral("medium")
@@ -1454,6 +1692,12 @@ void ProfileWorker::FetchModelOptions(bool refresh) {
   if (!http_->GetJson(path, &document, &error)) {
     qInfo("model options profile=%s failed: %s", qUtf8Printable(name_),
           qUtf8Printable(error));
+    // The picker's Refresh button waits on the catalog serial, so a failed
+    // rebuild has to end the wait too -- otherwise it spins forever.
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++state_.model_catalog_serial;
+    state_.model_catalog_error = error;
+    PublishLocked();
     return;
   }
   const QJsonObject root = document.object();
@@ -1503,6 +1747,8 @@ void ProfileWorker::FetchModelOptions(bool refresh) {
     }
   }
   models_loaded_ = true;
+  ++state_.model_catalog_serial;
+  state_.model_catalog_error.clear();
   PublishLocked();
   qInfo("model options profile=%s providers=%lld", qUtf8Printable(name_),
         static_cast<qint64>(state_.model_providers.size()));
@@ -1533,15 +1779,29 @@ void ProfileWorker::SetModel(const QString& provider, const QString& model) {
   if (session_id.isEmpty() || socket_ == nullptr || !socket_->IsConnected()) {
     return;
   }
-  // `--session` is explicit even though an exploratory provider pick is
-  // already session-scoped by default. It keeps a composer pick from ever
-  // rewriting the profile's configured model.
-  socket_->SetConfig(
-      session_id, QStringLiteral("model"),
-      QStringLiteral("%1 --provider %2 --session").arg(model, provider));
-  qInfo("model profile=%s provider=%s model=%s", qUtf8Printable(name_),
-        qUtf8Printable(provider), qUtf8Printable(model));
-  QTimer::singleShot(800, this, [this]() { FetchModelOptions(); });
+  // A model pick is a revision-fenced `session.mutate operation=model`. The
+  // retired `config.set` spelling of it is refused outright
+  // (`use_session_mutation_model`), and a refusal used to leave the pick in the
+  // composer only: the chat kept running on the profile default.
+  int revision = 0;
+  int generation = -1;
+  if (!FetchMutationFence(session_id, &revision, &generation)) {
+    PublishError(QStringLiteral("Could not switch model: no session fence"));
+    return;
+  }
+  PendingSessionMutation mutation;
+  mutation.session_id = session_id;
+  mutation.operation = QStringLiteral("model");
+  mutation.payload.insert(QStringLiteral("model"), model);
+  mutation.payload.insert(QStringLiteral("provider"), provider);
+  const int id = SendSessionMutation(std::move(mutation), revision, generation);
+  if (id < 0) {
+    PublishError(QStringLiteral("Could not switch model: gateway is not up"));
+    return;
+  }
+  qInfo("model profile=%s provider=%s model=%s revision=%d generation=%d",
+        qUtf8Printable(name_), qUtf8Printable(provider), qUtf8Printable(model),
+        revision, generation);
 }
 
 void ProfileWorker::UseDefaultModel() {
@@ -1760,22 +2020,24 @@ void ProfileWorker::FetchPage(const QString& page) {
     FetchArtifacts();
     return;
   }
+  int fetch_serial = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     PageState& state = state_.pages[page];
     state.loading = true;
     state.error.clear();
     state.notice.clear();
+    fetch_serial = ++page_fetch_serials_[page];
     PublishLocked();
   }
 
-  QJsonObject data;
-  QString error;
   // Memory provider configuration is addressed per provider, so it cannot be
   // a static page-source row. The settings page asks for `memory:<name>` and
   // reads the provider's declared schema from PageState::data["config"].
   const QString memory_prefix = QStringLiteral("memory:");
   if (page.startsWith(memory_prefix)) {
+    QJsonObject data;
+    QString error;
     const QString provider = page.mid(memory_prefix.size()).trimmed();
     if (provider.isEmpty()) {
       error = QStringLiteral("memory provider name is required");
@@ -1798,86 +2060,159 @@ void ProfileWorker::FetchPage(const QString& page) {
         error = source_error;
       }
     }
-  } else {
-    for (const PageSource& source : kPageSources) {
-      if (page != QLatin1String(source.page)) {
-        continue;
-      }
-      QString source_path = QLatin1String(source.path);
-      if ((source.profile_scoped || page == QLatin1String("webhooks") ||
-           page == QLatin1String("starmap")) &&
-          !name_.isEmpty()) {
-        source_path +=
-            QStringLiteral("?profile=%1")
-                .arg(QString::fromLatin1(QUrl::toPercentEncoding(name_)));
-      }
-      QJsonDocument document;
-      QString source_error;
-      if (!http_->GetJson(source_path, &document, &source_error, true,
-                          source.timeout_ms)) {
-        const QString labelled = QStringLiteral("%1: %2").arg(
-            QLatin1String(source.key), source_error);
-        if (error.isEmpty()) {
-          error = labelled;
-        } else {
-          error += QStringLiteral("\n") + labelled;
-        }
-        continue;
-      }
-      data.insert(QLatin1String(source.key),
-                  document.isObject() ? QJsonValue(document.object())
-                                      : QJsonValue(document.array()));
+    CommitPageFetch(page, fetch_serial, data, error, true);
+    qInfo("settings page profile=%s page=%s sources=%lld error=%s",
+          qUtf8Printable(name_), qUtf8Printable(page),
+          static_cast<qint64>(data.size()), qUtf8Printable(error));
+    return;
+  }
+
+  // Every static route of this page goes out at once and each reply is painted
+  // as it lands. Capability `toolsets` alone takes seconds on a cold gateway
+  // cache; reading the three sources in sequence made the page show nothing for
+  // the sum of them.
+  QStringList paths;
+  QStringList keys;
+  int timeout_ms = 0;
+  for (const PageSource& source : kPageSources) {
+    if (page != QLatin1String(source.page)) {
+      continue;
     }
+    QString source_path = QLatin1String(source.path);
+    if ((source.profile_scoped || page == QLatin1String("webhooks") ||
+         page == QLatin1String("starmap")) &&
+        !name_.isEmpty()) {
+      source_path +=
+          QStringLiteral("?profile=%1")
+              .arg(QString::fromLatin1(QUrl::toPercentEncoding(name_)));
+    }
+    paths.append(source_path);
+    keys.append(QLatin1String(source.key));
+    timeout_ms = std::max(timeout_ms, source.timeout_ms);
+  }
+  if (paths.isEmpty()) {
+    CommitPageFetch(page, fetch_serial, QJsonObject(),
+                    QStringLiteral("no gateway routes registered for this "
+                                   "page"),
+                    true);
+    return;
   }
 
-  if (data.isEmpty() && error.isEmpty()) {
-    error = QStringLiteral("no gateway routes registered for this page");
-  }
+  // The batch reports from inside GetJsonBatch's event loop, so the merged
+  // result outlives this frame.
+  auto data = std::make_shared<QJsonObject>();
+  auto error = std::make_shared<QString>();
+  auto remaining = std::make_shared<int>(static_cast<int>(paths.size()));
+  http_->GetJsonBatch(
+      paths,
+      [this, page, fetch_serial, keys, data, error,
+       remaining](int index, bool ok, const QJsonDocument& document,
+                  const QString& source_error) {
+        if (shutting_down_) {
+          return;
+        }
+        if (ok) {
+          data->insert(keys.at(index),
+                       document.isObject() ? QJsonValue(document.object())
+                                           : QJsonValue(document.array()));
+        } else {
+          const QString labelled =
+              QStringLiteral("%1: %2").arg(keys.at(index), source_error);
+          *error = error->isEmpty()
+                       ? labelled
+                       : *error + QStringLiteral("\n") + labelled;
+        }
+        if (--*remaining > 0) {
+          // Paint what answered so far; the slowest source fills in later.
+          CommitPageFetch(page, fetch_serial, *data, QString(), false);
+          return;
+        }
+        if (page == QStringLiteral("cron")) {
+          CommitPageFetch(page, fetch_serial, *data, QString(), false);
+          const QJsonObject base = *data;
+          QTimer::singleShot(0, this, [this, page, fetch_serial, base]() {
+            FetchCronRuns(page, fetch_serial, base);
+          });
+          return;
+        }
+        CommitPageFetch(page, fetch_serial, *data, *error, true);
+        qInfo("settings page profile=%s page=%s sources=%lld error=%s",
+              qUtf8Printable(name_), qUtf8Printable(page),
+              static_cast<qint64>(data->size()), qUtf8Printable(*error));
+      },
+      timeout_ms);
+}
 
+void ProfileWorker::FetchCronRuns(const QString& page, int fetch_serial,
+                                  const QJsonObject& base) {
+  if (shutting_down_ || http_ == nullptr) {
+    return;
+  }
   // Cron has no batch run-history route: fetch the last few runs of each job
   // (bounded, so a long job list cannot turn one page load into hundreds).
-  if (page == QStringLiteral("cron")) {
-    QJsonArray jobs = data.value(QStringLiteral("jobs")).toArray();
-    if (!jobs.isEmpty()) {
-      QJsonObject runs;
-      int fetched = 0;
-      for (const QJsonValue& value : jobs) {
-        if (fetched++ >= 10) {
-          break;
+  QStringList paths;
+  QStringList ids;
+  for (const QJsonValue& value :
+       base.value(QStringLiteral("jobs")).toArray()) {
+    if (ids.size() >= 10) {
+      break;
+    }
+    const QString job_id =
+        value.toObject().value(QStringLiteral("id")).toString();
+    if (job_id.isEmpty()) {
+      continue;
+    }
+    ids.append(job_id);
+    paths.append(
+        QStringLiteral("/api/cron/jobs/%1/runs?limit=5").arg(job_id));
+  }
+  if (paths.isEmpty()) {
+    CommitPageFetch(page, fetch_serial, base, QString(), true);
+    return;
+  }
+  auto runs = std::make_shared<QJsonObject>();
+  auto remaining = std::make_shared<int>(static_cast<int>(paths.size()));
+  http_->GetJsonBatch(
+      paths,
+      [this, page, fetch_serial, base, ids, runs,
+       remaining](int index, bool ok, const QJsonDocument& document,
+                  const QString&) {
+        if (shutting_down_) {
+          return;
         }
-        const QString job_id =
-            value.toObject().value(QStringLiteral("id")).toString();
-        if (job_id.isEmpty()) {
-          continue;
-        }
-        QJsonDocument document;
-        QString run_error;
-        if (http_->GetJson(
-                QStringLiteral("/api/cron/jobs/%1/runs?limit=5").arg(job_id),
-                &document, &run_error)) {
-          runs.insert(
-              job_id,
+        if (ok) {
+          const QJsonValue rows =
               document.isObject()
                   ? QJsonValue(document.object().value(QStringLiteral("runs")))
-                  : QJsonValue(document.array()));
+                  : QJsonValue(document.array());
+          runs->insert(ids.at(index), rows);
         }
-      }
-      data.insert(QStringLiteral("runs"), runs);
-    }
-  }
+        if (--*remaining > 0) {
+          return;
+        }
+        QJsonObject data = base;
+        data.insert(QStringLiteral("runs"), *runs);
+        CommitPageFetch(page, fetch_serial, data, QString(), true);
+      },
+      0);
+}
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    PageState& state = state_.pages[page];
+bool ProfileWorker::CommitPageFetch(const QString& page, int fetch_serial,
+                                    const QJsonObject& data,
+                                    const QString& error, bool done) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (page_fetch_serials_.value(page) != fetch_serial) {
+    return false;
+  }
+  PageState& state = state_.pages[page];
+  state.data = data;
+  if (done) {
     state.loading = false;
     state.loaded = error.isEmpty();
     state.error = error;
-    state.data = data;
-    PublishLocked();
   }
-  qInfo("settings page profile=%s page=%s sources=%lld error=%s",
-        qUtf8Printable(name_), qUtf8Printable(page),
-        static_cast<qint64>(data.size()), qUtf8Printable(error));
+  PublishLocked();
+  return true;
 }
 
 void ProfileWorker::FetchArtifacts() {
@@ -2131,16 +2466,15 @@ void ProfileWorker::PatchSession(const QString& session_id,
   FetchSessions();
 }
 
-void ProfileWorker::DeleteSession(const QString& session_id) {
-  if (shutting_down_ || http_ == nullptr || session_id.isEmpty()) {
-    return;
+bool ProfileWorker::FetchMutationFence(const QString& session_id, int* revision,
+                                       int* generation) {
+  if (http_ == nullptr || session_id.isEmpty()) {
+    return false;
   }
-  // Delete is fenced on THREE identities: request_id + expected_revision +
-  // expected_generation. A delete without the generation is answered
-  // 400 invalid_params, and a stale generation is a 409 admission_conflict.
-  // Read them from the mutation snapshot first (what the desktop does).
-  const QString escaped =
-      QString::fromLatin1(QUrl::toPercentEncoding(session_id));
+  // A session mutation is fenced on request_id + expected_revision +
+  // expected_generation. Without the generation it is `invalid_params`, and a
+  // stale one is `revision_conflict`. Read both counters from the snapshot
+  // route first (what the desktop does).
   QString profile_query;
   if (!name_.isEmpty()) {
     profile_query =
@@ -2149,28 +2483,54 @@ void ProfileWorker::DeleteSession(const QString& session_id) {
   }
   QJsonDocument document;
   QString error;
-  if (!http_->GetJson(QStringLiteral("/api/sessions/%1/mutation-snapshot%2")
-                          .arg(escaped, profile_query),
-                      &document, &error)) {
+  if (!http_->GetJson(
+          QStringLiteral("/api/sessions/%1/mutation-snapshot%2")
+              .arg(QString::fromLatin1(QUrl::toPercentEncoding(session_id)),
+                   profile_query),
+          &document, &error)) {
     if (!error.isEmpty()) {
       PublishError(error);
     }
-    return;
+    return false;
   }
   const QJsonObject snapshot = document.object();
-  const int revision =
-      snapshot.value(QStringLiteral("runtime_revision")).toInt();
-  const int generation =
-      snapshot.value(QStringLiteral("runtime_generation")).toInt();
+  *revision = snapshot.value(QStringLiteral("runtime_revision")).toInt();
+  *generation = snapshot.value(QStringLiteral("runtime_generation")).toInt(-1);
+  return true;
+}
+
+int ProfileWorker::SendSessionMutation(PendingSessionMutation mutation,
+                                       int revision, int generation) {
+  if (socket_ == nullptr || !socket_->IsConnected()) {
+    return -1;
+  }
+  const int id = socket_->SessionMutate(mutation.session_id, mutation.operation,
+                                        mutation.payload, revision, generation);
+  if (id >= 0) {
+    pending_session_mutations_[id] = std::move(mutation);
+  }
+  return id;
+}
+
+void ProfileWorker::DeleteSession(const QString& session_id) {
+  if (shutting_down_ || http_ == nullptr || session_id.isEmpty()) {
+    return;
+  }
+  int revision = 0;
+  int generation = -1;
+  if (!FetchMutationFence(session_id, &revision, &generation)) {
+    return;
+  }
+  const QString escaped =
+      QString::fromLatin1(QUrl::toPercentEncoding(session_id));
+  QJsonDocument document;
+  QString error;
   if (socket_ != nullptr && socket_->IsConnected()) {
-    const int id = socket_->SessionMutate(session_id, QStringLiteral("delete"),
-                                          QJsonObject(), revision, generation);
-    if (id >= 0) {
-      PendingSessionMutation pending;
-      pending.session_id = session_id;
-      pending.operation = QStringLiteral("delete");
-      pending.remove = true;
-      pending_session_mutations_[id] = std::move(pending);
+    PendingSessionMutation pending;
+    pending.session_id = session_id;
+    pending.operation = QStringLiteral("delete");
+    pending.remove = true;
+    if (SendSessionMutation(std::move(pending), revision, generation) >= 0) {
       qInfo("session delete rpc id=%s revision=%d generation=%d",
             qUtf8Printable(session_id), revision, generation);
       return;
@@ -2216,10 +2576,15 @@ void ProfileWorker::ExecuteSlash(const QString& command) {
     return;
   }
   const QString trimmed = command.trimmed();
+  // `slash.exec` resolves `session_id` in the gateway's live registry, so it
+  // answers `not_found` for a stored id the gateway has not loaded (or has
+  // re-keyed after a compaction). The runtime id a resume reported is the key
+  // that registry actually holds; fall back to the stored one until we have it.
   QString session_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    session_id = state_.selected_session_id;
+    session_id = runtime_session_id_.isEmpty() ? state_.selected_session_id
+                                               : runtime_session_id_;
   }
   // The gateway dispatch verbs take the bare name and the rest of the line.
   QString name = trimmed;
@@ -2236,7 +2601,7 @@ void ProfileWorker::ExecuteSlash(const QString& command) {
     return;
   }
   pending_commands_[id] = PendingSlashRequest{trimmed, name, arg, session_id,
-                                              0, false};
+                                              0, false, false};
   qInfo("slash profile=%s command=%s", qUtf8Printable(name_),
         qUtf8Printable(trimmed));
 }
@@ -2264,7 +2629,7 @@ void ProfileWorker::ExecuteSlashDispatch(const QString& command,
     return;
   }
   pending_commands_[id] = PendingSlashRequest{command, name, arg, session_id,
-                                              alias_depth, true};
+                                              alias_depth, true, false};
 }
 
 void ProfileWorker::DisplaySlashOutput(const QString& output,
@@ -2312,6 +2677,21 @@ bool ProfileWorker::HandleSlashResponse(int id, const QJsonObject& result,
   pending_commands_.erase(command_it);
 
   if (!error.isEmpty()) {
+    // `not_found` means the gateway never held this id: it is a stored session
+    // the process has not loaded, or one a compaction re-keyed. `/skills` lives
+    // per profile, so it must not fail on a stale key -- resume the stored id
+    // and re-issue the command against the live one the answer names.
+    if (!request.retried && error.contains(QStringLiteral("not_found"))) {
+      QString stored;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stored = StoredSessionKeyLocked(request.session_id);
+        runtime_session_id_.clear();
+      }
+      reslash_after_resume_.push_back(request);
+      RequestResume(stored);
+      return true;
+    }
     // Only slash.exec's exact "use command.dispatch" refusals fall through.
     // A helper crash/timeout is shown as itself; a mutating command already
     // forwarded by slash.exec must never run twice.
@@ -2336,6 +2716,43 @@ bool ProfileWorker::HandleSlashResponse(int id, const QJsonObject& result,
   return true;
 }
 
+void ProfileWorker::ReissueSlash(const PendingSlashRequest& request) {
+  if (socket_ == nullptr || !socket_->IsConnected()) {
+    PublishError(QStringLiteral("%1: the gateway is not connected")
+                     .arg(request.name));
+    return;
+  }
+  PendingSlashRequest pending = request;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!runtime_session_id_.isEmpty()) {
+      pending.session_id = runtime_session_id_;
+    }
+  }
+  pending.retried = true;
+  int id = -1;
+  if (request.dispatched) {
+    QString bare_name = request.name.trimmed();
+    if (bare_name.startsWith(QLatin1Char('/'))) {
+      bare_name.remove(0, 1);
+    }
+    id = socket_->RequestRpc(
+        QStringLiteral("command.dispatch"),
+        QJsonObject{{QStringLiteral("name"), bare_name},
+                    {QStringLiteral("arg"), request.arg},
+                    {QStringLiteral("session_id"), pending.session_id}});
+  } else {
+    id = socket_->ExecuteSlashCommand(pending.session_id, request.command);
+  }
+  if (id < 0) {
+    PublishError(QStringLiteral("gateway is not connected"));
+    return;
+  }
+  pending_commands_[id] = pending;
+  qInfo("slash retry profile=%s command=%s", qUtf8Printable(name_),
+        qUtf8Printable(request.command));
+}
+
 void ProfileWorker::ApplySlashResult(const QString& command,
                                      const QString& name, const QString& arg,
                                      const QString& session_id,
@@ -2348,6 +2765,11 @@ void ProfileWorker::ApplySlashResult(const QString& command,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     selected = state_.selected_session_id;
+    // The command may have run against the live runtime id (the gateway only
+    // holds that key), which still names this conversation.
+    if (session_id == runtime_session_id_) {
+      selected = session_id;
+    }
   }
   if (!session_id.isEmpty() && selected != session_id) {
     Note(QStringLiteral("%1: the chat changed before the result arrived")
@@ -2402,7 +2824,7 @@ void ProfileWorker::ApplySlashResult(const QString& command,
                                 : QStringLiteral("send")));
         return;
       }
-      SendPromptInternal(dispatch.message, 0, false, false, {}, false, {},
+      SendPromptInternal(dispatch.message, 0, {}, false, {},
                          false, false, dispatch.display);
       // /retry and /undo mutate durable history before returning their send.
       if (name == QStringLiteral("/retry") ||
@@ -2625,7 +3047,7 @@ void ProfileWorker::SteerWithCallback(const QString& text, SteerCallback done) {
     Note(
         QStringLiteral("/steer: no turn is running, so the text was sent as "
                        "a new prompt"));
-    SendPromptInternal(text, 0, false, false, {}, false,
+    SendPromptInternal(text, 0, {}, false,
                        [finish](bool ok, const QString& message) {
                          finish(ok, message.isEmpty()
                                         ? QStringLiteral(
@@ -2897,7 +3319,24 @@ void ProfileWorker::FetchSlashCatalog() {
     std::lock_guard<std::mutex> lock(mutex_);
     session_id = state_.selected_session_id;
   }
-  pending_catalog_id_ = socket_->FetchCommandCatalog(session_id);
+  // `commands.catalog` resolves the calling session to find its workspace, and
+  // answers `not_found` for a cached/durable id this gateway process does not
+  // hold. The catalog is per profile, not per session, so an id the gateway
+  // already refused is dropped instead of costing the profile its palette.
+  if (!session_id.isEmpty() && session_id == catalog_session_rejected_) {
+    session_id.clear();
+  }
+  const int id =
+      socket_->FetchCommandCatalog(session_id, !catalog_profile_rejected_);
+  if (id < 0) {
+    // Not connected, so nothing went out: leave `catalog_requested_` clear and
+    // let the next connect ask, instead of freezing this profile on the
+    // built-in command list for the rest of the process.
+    return;
+  }
+  catalog_requested_ = true;
+  pending_catalog_id_ = id;
+  pending_catalog_session_ = session_id;
 }
 
 void ProfileWorker::AttachFile(const QString& local_path) {
@@ -3165,6 +3604,12 @@ void ProfileWorker::FetchMessages(const QString& session_id) {
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // `GetJson` spins a nested event loop on this thread, so a queued
+    // `SelectSession` can land while this page is in flight. Applying it now
+    // would paint another chat's transcript under the newly selected header.
+    if (state_.selected_session_id != session_id) {
+      return;
+    }
     // REST history is authoritative for completed rows, but its write can
     // land just after `message.complete`. Keep the live transcript for a
     // recent reasoning-only turn the backend has not projected yet instead of
@@ -3217,7 +3662,9 @@ void ProfileWorker::FetchMessages(const QString& session_id) {
       if (state_.status_text != QStringLiteral("stopping")) {
         state_.status_text = QStringLiteral("working");
       }
-    } else {
+    } else if (state_.status_text != QStringLiteral("stopped")) {
+      // A settled Stop outranks a between-turn projection: it stays the status
+      // of this chat until the next turn replaces it.
       state_.status_text = QStringLiteral("ready");
     }
     history_loaded_ = true;
@@ -3305,11 +3752,14 @@ void ProfileWorker::OnSocketConnected(const QString& subprotocol) {
       if (state_.status_text != QStringLiteral("stopping")) {
         state_.status_text = QStringLiteral("working");
       }
-    } else {
+    } else if (state_.status_text != QStringLiteral("stopped")) {
       state_.status_text = QStringLiteral("ready");
     }
     PublishLocked();
   }
+  // A reconnect may land on a gateway with a new registry or a fresh skill
+  // root: refetch instead of serving the list from the previous connection.
+  catalog_requested_ = false;
   if (pending_new_session_) {
     pending_new_session_ = false;
     const QString cwd = pending_new_session_cwd_;
@@ -3878,7 +4328,7 @@ void ProfileWorker::OnSocketEvent(const QString& type,
         if (state_.status_text != QStringLiteral("stopping")) {
           state_.status_text = QStringLiteral("working");
         }
-      } else {
+      } else if (state_.status_text != QStringLiteral("stopped")) {
         state_.status_text = QStringLiteral("ready");
       }
       PublishLocked();
@@ -4011,6 +4461,29 @@ void ProfileWorker::OnSocketEvent(const QString& type,
       QTimer::singleShot(800, this, [this]() { FetchSessions(); });
     }
     return;
+  }
+  // A settled Stop is final for the claim it cancelled. Text still in flight
+  // for that generation (a queued `message.start`, deltas, tool frames) must
+  // not restart the working pill or append to a transcript the user just
+  // cancelled. A frame that names a newer claim reopens normal handling: that
+  // is a queued admission the gateway started, which is real work again.
+  {
+    bool drop_cancelled = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_settled_ && IsLiveTurnEvent(type)) {
+        if (DropCancelledTurnFrame(true, stop_generation_,
+                                   generation.isDouble(),
+                                   generation.toInt())) {
+          drop_cancelled = true;
+        } else {
+          stop_settled_ = false;
+        }
+      }
+    }
+    if (drop_cancelled) {
+      return;
+    }
   }
   // Only a claim for the session on screen may fence Stop/Steer. A late event
   // from a previously attached session carries a different generation and
@@ -4379,6 +4852,14 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
   if (shutting_down_) {
     return;
   }
+  // Name the conversation this answer belongs to. `session.resume` is the only
+  // request that can re-key a chat, so the stored id it asked about is what
+  // ties the answer's runtime id back to the row the sidebar shows.
+  QString resume_requested;
+  if (id == pending_resume_id_) {
+    pending_resume_id_ = -1;
+    resume_requested = std::exchange(pending_resume_session_, QString());
+  }
   if (HandleActivePromptResponse(id, result, error)) {
     return;
   }
@@ -4403,7 +4884,51 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     const PendingSessionMutation pending = mutation->second;
     pending_session_mutations_.erase(mutation);
     if (!error.isEmpty()) {
+      // A lost race names the counters that won. Re-send once against them
+      // instead of leaving the composer on a model the session never took.
+      const QJsonObject data =
+          result.value(QStringLiteral("data")).toObject();
+      if (error.contains(QStringLiteral("revision_conflict")) &&
+          !pending.retried && pending.operation == QStringLiteral("model") &&
+          data.contains(QStringLiteral("revision"))) {
+        PendingSessionMutation retry = pending;
+        retry.retried = true;
+        const int retry_revision =
+            data.value(QStringLiteral("revision")).toInt();
+        const int retry_generation =
+            data.value(QStringLiteral("execution_generation")).toInt(-1);
+        if (SendSessionMutation(std::move(retry), retry_revision,
+                                retry_generation) >= 0) {
+          qInfo("model retry profile=%s revision=%d generation=%d",
+                qUtf8Printable(name_), retry_revision, retry_generation);
+          return;
+        }
+      }
       PublishError(error);
+      return;
+    }
+    if (pending.operation == QStringLiteral("model")) {
+      // A guarded target writes nothing; only the owner's ``confirm`` token
+      // applies it, and that exchange belongs to an interactive /model. Say so
+      // and drop the pin so the composer shows what the session really runs.
+      if (result.value(QStringLiteral("status")).toString() ==
+          QStringLiteral("confirmation_required")) {
+        QString message =
+            result.value(QStringLiteral("confirm_message")).toString();
+        if (message.trimmed().isEmpty()) {
+          message = QStringLiteral("This model needs a confirmation.");
+        }
+        Note(QStringLiteral("%1\nModel not switched.").arg(message));
+        std::lock_guard<std::mutex> lock(mutex_);
+        pinned_session_id_.clear();
+        pinned_provider_.clear();
+        pinned_model_.clear();
+      }
+      // The switch landed, so the pin now says what the session runs. Keep it
+      // until the list row or a session.info reports the same pick: clearing it
+      // here lets the next defaults refresh paint the profile model back over
+      // the choice the gateway just accepted.
+      FetchSessions();
       return;
     }
     if (pending.remove) {
@@ -4454,6 +4979,30 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
   if (id == pending_catalog_id_) {
     pending_catalog_id_ = -1;
     if (!error.isEmpty()) {
+      const QString sent_session = std::exchange(pending_catalog_session_,
+                                                 QString());
+      if (!catalog_profile_rejected_ &&
+          error.contains(QStringLiteral("profile_mismatch"))) {
+        // The gateway binds a catalog to the ticket's home and wants the bare
+        // profile name. A name it will not take (an alias, a renamed home) is
+        // answered without `profile` -- exactly what older builds sent.
+        catalog_profile_rejected_ = true;
+        FetchSlashCatalog();
+        return;
+      }
+      if (!sent_session.isEmpty() &&
+          (error.contains(QStringLiteral("not_found")) ||
+           error.contains(QStringLiteral("invalid_params")))) {
+        // Ask again without the session: a profile must never lose /skills
+        // because the id it restored on launch is gone from the gateway.
+        catalog_session_rejected_ = sent_session;
+        FetchSlashCatalog();
+        return;
+      }
+      // A failed catalog used to latch: `catalog_requested_` stayed set, so the
+      // profile never retried and never offered /skills. Clear it and let the
+      // next attach (or reconnect) ask again.
+      catalog_requested_ = false;
       return;
     }
     std::vector<SlashEntry> entries;
@@ -4594,6 +5143,9 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       admission_status_.clear();
       pending_receipt_id_ = -1;
       execution_generation_ = -1;
+      stop_settled_ = false;
+      stop_pending_ = false;
+      stop_generation_ = -1;
       state_.running = false;
       state_.running_session_id.clear();
       state_.error_text.clear();
@@ -4685,9 +5237,15 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     std::lock_guard<std::mutex> lock(mutex_);
     // Replay frames are keyed by the runtime id. Adopt it before the replay
     // answer arrives, otherwise the session filter drops every replayed
-    // message for a resumed conversation.
-    if (!runtime.isEmpty() && !stored.isEmpty() &&
-        stored == state_.selected_session_id) {
+    // message for a resumed conversation. A compaction hands the same
+    // conversation a fresh id, so the answer is trusted whenever it belongs to
+    // the resume we sent -- comparing its `stored_session_id` instead would
+    // never adopt the new id, leaving every session-scoped RPC (`slash.exec`
+    // included) on a key the gateway no longer holds.
+    if (!runtime.isEmpty() &&
+        (stored == state_.selected_session_id ||
+         (!resume_requested.isEmpty() &&
+          resume_requested == state_.selected_session_id))) {
       runtime_session_id_ = runtime;
     }
     if (!runtime.isEmpty() && !stored.isEmpty()) {
@@ -4731,6 +5289,16 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     pending_receipt_id_ = socket_->RequestRpc(
         QStringLiteral("prompt.receipt"),
         BuildPromptReceiptParams(receipt_session, receipt_admission));
+  }
+  // A slash refused with `not_found` waited for this answer: the live id is
+  // known now, so run it instead of leaving the user with a dead command.
+  std::vector<PendingSlashRequest> reslash;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reslash.swap(reslash_after_resume_);
+  }
+  for (const PendingSlashRequest& request : reslash) {
+    ReissueSlash(request);
   }
 }
 
@@ -5002,11 +5570,18 @@ void ProfileWorker::CompleteAssistant(const QString& text,
           turn_prompt_by_session_.take(completed_session);
       state_.running = false;
       state_.running_session_id.clear();
-      CompleteTurn(&state_, failure);
+      // The user cancelled this turn. An `interrupted` failure frame is the
+      // expected end of a Stop, so keep the settled "stopped" state instead of
+      // turning the cancellation red or announcing it as a finished turn.
+      const bool cancelled = stop_settled_;
+      CompleteTurn(&state_, cancelled ? QString() : failure);
+      if (cancelled) {
+        state_.status_text = QStringLiteral("stopped");
+      }
       // A completion for a turn that began before this UI attached has no start
       // stamp and no prompt. It is still worth folding into the transcript, but
       // a banner for it would arrive as a phantom "finished in 0.0s".
-      if (started > 0 || was_running) {
+      if (!cancelled && (started > 0 || was_running)) {
         RecordTurnCompletion(&state_, completed_session, completed_prompt,
                              failure, elapsed_ms);
       }

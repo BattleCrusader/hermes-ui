@@ -77,14 +77,12 @@ class ProfileWorker : public QObject {
   // image tickets instead of only paths in the text.
   void SendPromptWithAttachments(const QString& text,
                                  const QStringList& attachments);
-  // Edit-and-resend / regenerate: drop the target user row and everything
-  // after it before submitting the replacement text.
-  void SendPromptAt(const QString& text, qint64 truncate_before_row_id,
-                    bool confirm_empty_truncate, bool confirm_deep_truncate);
+  // Edit-and-resend / regenerate: cut the transcript back to the target user
+  // row with `session.mutate operation="rewind"`, then submit the replacement
+  // text as an ordinary prompt.
+  void SendPromptAt(const QString& text, qint64 rewind_before_row_id);
   void SendPromptAtWithAttachments(const QString& text,
-                                   qint64 truncate_before_row_id,
-                                   bool confirm_empty_truncate,
-                                   bool confirm_deep_truncate,
+                                   qint64 rewind_before_row_id,
                                    const QStringList& attachments);
   void NewSession();
   // Project-scoped new chat: `session.create` carries cwd/cwd_explicit so the
@@ -96,6 +94,15 @@ class ProfileWorker : public QObject {
   void Interrupt();
   // Desktop `/stop`: interrupt the turn, then stop this session's processes.
   void Stop();
+  // Mark the chat "stopping" and arm the local settle deadline. The relay does
+  // the actual interrupting on its own thread, so this is what keeps the screen
+  // honest when the relay's answer is slow or never arrives.
+  void NoteStopRequested(const QString& session_id);
+  // The stop path has finished (relay answer, or the deadline armed by Stop).
+  // The cancelled claim is terminal for this chat: end the turn locally so the
+  // composer returns to Send and the status reads "stopped" instead of hanging
+  // on "stopping" until an event the interrupted turn may never send.
+  void SettleStop(const QString& session_id);
   void Refresh();
   void AttachIfForeground();
   void RespondRequest(const QString& request_id, const QJsonObject& result);
@@ -114,6 +121,16 @@ class ProfileWorker : public QObject {
   // Settings data pages. The worker owns the route table so the view only
   // names a page ("providers", "cron", ...) and a source key.
   void FetchPage(const QString& page);
+  // Second phase of the cron page: the run history is per job id, so it can
+  // only fan out once the job list has landed. Bounded to the same ten jobs the
+  // page shows.
+  void FetchCronRuns(const QString& page, int fetch_serial,
+                     const QJsonObject& base);
+  // Applies one page read. A read that has been superseded by a newer
+  // FetchPage for the same page is dropped (`fetch_serial` decides).
+  bool CommitPageFetch(const QString& page, int fetch_serial,
+                       const QJsonObject& data, const QString& error,
+                       bool done);
   void PageAction(const QString& page, const QString& method,
                   const QString& path, const QJsonObject& body);
   void FetchArtifacts();
@@ -187,9 +204,7 @@ class ProfileWorker : public QObject {
  private:
   void FinishActionRequest(quint64 token, const QString& method,
                            const QString& route, const QJsonObject& body);
-  void SendPromptInternal(const QString& text, qint64 truncate_before_row_id,
-                          bool confirm_empty_truncate,
-                          bool confirm_deep_truncate,
+  void SendPromptInternal(const QString& text, qint64 rewind_before_row_id,
                           const QStringList& attachments = {},
                           bool queued = false, SteerCallback done = {},
                           bool after_active = false,
@@ -198,6 +213,9 @@ class ProfileWorker : public QObject {
   void StartNextPromptOperation();
   void SendActivePromptAttachments();
   void SubmitActivePromptOperation();
+  // Send the rewind for the active edit/regenerate, or fail the operation when
+  // the fence cannot be read. The prompt follows from its response.
+  void StartActivePromptRewind();
   bool HandleActivePromptResponse(int id, const QJsonObject& result,
                                   const QString& error);
   // Slash commands share one response contract: slash.exec for worker
@@ -274,6 +292,8 @@ class ProfileWorker : public QObject {
                          const QString& admission_id);
   void PublishLocked();
   void MaybePublishLocked();
+  // Arm the stop deadline for the chat on screen. Caller holds mutex_.
+  void note_stop_pending_locked();
   void PublishError(const QString& error, bool ends_turn = false);
   void NoteActivityLocked();
   void FinishHubRequest(quint64 token, const QString& route);
@@ -292,6 +312,10 @@ class ProfileWorker : public QObject {
   QTimer* refresh_timer_ = nullptr;
   QTimer* message_refresh_timer_ = nullptr;
   QTimer* cache_timer_ = nullptr;
+  // Backstop for a Stop whose relay answer never arrives (socket stuck in
+  // reconnect backoff, wedged gateway). The stop must still end on screen.
+  QTimer* stop_settle_timer_ = nullptr;
+  QString stop_session_id_;
 
   mutable std::mutex mutex_;
   ProfileSnapshot state_;
@@ -310,11 +334,28 @@ class ProfileWorker : public QObject {
   QString pending_create_project_id_;
   QString pending_create_cwd_;
   int pending_catalog_id_ = -1;
+  // The session id the in-flight catalog request carried, so a `not_found`
+  // answer can name it and the retry can drop it.
+  QString pending_catalog_session_;
+  // Session id the gateway already refused (`not_found`): every later fetch
+  // omits it. The catalog is per profile, so the id only sharpens the scope.
+  QString catalog_session_rejected_;
+  // The in-flight `session.resume`: its request id, and the stored id it asked
+  // about. The answer names the live runtime id, which can differ after a
+  // compaction, and only this pairing ties it back to the sidebar's row.
+  int pending_resume_id_ = -1;
+  QString pending_resume_session_;
   bool catalog_requested_ = false;
+  // Set once the gateway refuses `commands.catalog` with `profile_mismatch`:
+  // every later fetch then omits `profile` instead of failing again.
+  bool catalog_profile_rejected_ = false;
   // Execution identity of the turn currently claimed on this session; the
   // gateway fences session.steer / session.interrupt on it. Atomic because the
   // UI reads it when Stop must leave immediately.
   std::atomic<int> execution_generation_{-1};
+  // Send `session.resume` and remember which stored id it is about, so the
+  // answer's (possibly different) runtime id can be adopted for that chat.
+  void RequestResume(const QString& stored_session_id);
   struct PendingSlashRequest {
     QString command;
     QString name;
@@ -322,19 +363,50 @@ class ProfileWorker : public QObject {
     QString session_id;
     int alias_depth = 0;
     bool dispatched = false;
+    // A `not_found` rejection is retried once after a resume; the flag keeps a
+    // gateway that keeps refusing from looping.
+    bool retried = false;
   };
+  // Re-issue a slash command that was refused with `not_found` once the resume
+  // answer has named the live runtime id for its chat.
+  void ReissueSlash(const PendingSlashRequest& request);
   std::map<int, PendingSlashRequest> pending_commands_;
+  // Slash commands that hit `not_found` because the gateway did not hold the
+  // stored id; they are re-issued against the runtime id the resume returns.
+  std::vector<PendingSlashRequest> reslash_after_resume_;
   // session.interrupt answers are not user-facing: a turn that settled between
   // the click and the RPC is a normal race, not an error.
   std::set<int> pending_interrupts_;
+  // A stop was asked for and has not been settled yet. Any turn this client
+  // starts, or a session switch, cancels the pending settle: the deadline must
+  // never end a turn the user began after the stop.
+  bool stop_pending_ = false;
+  // True between a settled Stop and the next turn this client starts. The
+  // cancelled claim's tail frames (`message.start`/deltas queued behind the
+  // interrupt) must not resurrect the working pill or append to a transcript
+  // the user just cancelled.
+  bool stop_settled_ = false;
+  // Generation of the claim the settled Stop cancelled.
+  int stop_generation_ = -1;
   std::map<int, quint64> pending_rpc_;
   struct PendingSessionMutation {
     QString session_id;
     QString operation;
-    QJsonObject patch;
     bool remove = false;
+    // A model pick is fenced, so a lost race answers `revision_conflict` with
+    // the counters that won. Re-sent once against those, then left alone.
+    QJsonObject payload;
+    bool retried = false;
   };
   std::map<int, PendingSessionMutation> pending_session_mutations_;
+  // Revision/generation fence for a `session.mutate`, read from the same
+  // snapshot route the sidebar's delete uses. Returns false (and reports) when
+  // the counters cannot be read, because an unfenced mutate is rejected.
+  bool FetchMutationFence(const QString& session_id, int* revision,
+                          int* generation);
+  // Send a fenced `session.mutate` and track its answer.
+  int SendSessionMutation(PendingSessionMutation mutation, int revision,
+                          int generation);
   // Outbound prompt/steer work is serialized: one RPC acknowledgement at a
   // time, in submission order. Deferred prompts wait for session.create, then
   // enter the same queue.
@@ -366,6 +438,9 @@ class ProfileWorker : public QObject {
   };
   QHash<QString, DeferredBackgroundCompletion> background_completions_;
   QHash<QString, bool> background_running_by_session_;
+  // Last FetchPage generation per page, so a slow read cannot overwrite the
+  // fresh one that a second navigation started.
+  QHash<QString, int> page_fetch_serials_;
   quint64 background_completion_serial_ = 0;
   PendingPromptTracker pending_prompts_;
   bool pending_prompts_baseline_ready_ = false;

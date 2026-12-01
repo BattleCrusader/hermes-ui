@@ -17,12 +17,14 @@
 #include "src/slash_commands.h"
 #include "src/theme.h"
 
+class QCheckBox;
 class QDialog;
+class QLabel;
 class QListWidget;
 class QTimer;
 class QPushButton;
 class QTextEdit;
-class QTextEdit;
+class QVBoxLayout;
 
 namespace hermes::ui {
 
@@ -45,7 +47,9 @@ class Composer : public QWidget {
   // "Using Anthropic \u00b7 claude-sonnet-4-5".
   QString ModelSwitcherHeaderText() const;
   void SetModelCatalog(const std::vector<ModelProvider>& providers,
-                       const QString& provider, const QString& model);
+                       const QString& provider, const QString& model,
+                       int catalog_serial = 0,
+                       const QString& catalog_error = QString());
   // Local model-picker visibility. Empty means every catalog model is shown.
   void SetHiddenModels(const QSet<QString>& hidden);
   QSet<QString> HiddenModels() const { return hidden_models_; }
@@ -180,6 +184,9 @@ class Composer : public QWidget {
   void UpdateModelChip();
   void ShowReasoningMenu();
   QDialog* BuildModelVisibilityDialog();
+  // Rebuilds the visible-models list from `providers_`, keeping the boxes the
+  // user already toggled and the providers they expanded.
+  void PopulateModelVisibility();
   void ShowModelVisibilityDialog();
   void Submit();
   QString SubmissionText() const;
@@ -215,8 +222,21 @@ class Composer : public QWidget {
   bool editor_focused_ = false;
   bool suppress_draft_changed_ = false;
   QPointer<QDialog> model_visibility_dialog_;
+  // Live handles into the open picker so a refreshed catalog can repaint it
+  // instead of closing it.
+  QWidget* model_visibility_content_ = nullptr;
+  QVBoxLayout* model_visibility_form_ = nullptr;
+  QLabel* model_visibility_status_ = nullptr;
+  QPushButton* model_visibility_refresh_ = nullptr;
+  QHash<QString, QCheckBox*> model_visibility_boxes_;
+  std::vector<std::pair<QCheckBox*, std::vector<QCheckBox*>>>
+      model_visibility_groups_;
+  QSet<QString> model_visibility_open_;
+  // Serial of the last catalog applied, and the one an in-flight picker refresh
+  // is waiting for.
+  int model_catalog_serial_ = 0;
+  int model_refresh_serial_ = 0;
   bool model_refresh_pending_ = false;
-  bool model_refresh_completed_ = false;
 };
 
 }  // namespace hermes::ui

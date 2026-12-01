@@ -74,10 +74,15 @@ QString GlobalStyleSheet(const Theme& theme) {
              " background: %3; color: %1; border: 1px solid %4;"
              " border-radius: 8px; padding: 4px;"
              " selection-background-color: %8; selection-color: %1; }"
-             "QCheckBox { color: %1; spacing: 8px; }"
+             "QCheckBox { color: %1; spacing: 8px; min-height: 18px; }"
+             // A box that matches the cap height of the 11-13px labels beside
+             // it. Anything larger reads as a filled block instead of a tick.
+             // The row min-height above keeps the indicator from spilling past
+             // a label-height row, which is what stacks neighbouring ticks into
+             // one solid bar.
              "QCheckBox::indicator {"
-             " width: 16px; height: 16px; border: 1px solid %9;"
-             " border-radius: 4px; background: %3; }"
+             " width: 13px; height: 13px; border: 1px solid %9;"
+             " border-radius: 3px; background: %3; }"
              "QCheckBox::indicator:hover { border-color: %5; }"
              "QCheckBox::indicator:checked {"
              " background: %5; border-color: %5; image: url(:/check.svg); }"
@@ -90,6 +95,9 @@ QString GlobalStyleSheet(const Theme& theme) {
              " background: %3; color: %1; border: 1px solid %4;"
              " border-radius: 8px; padding: 4px; }"
              "QMenu::item { padding: 6px 20px; border-radius: 6px; }"
+             // Without an explicit box the platform check mark is scaled to
+             // the whole item rect, which draws a tick taller than the text.
+             "QMenu::indicator { width: 12px; height: 12px; }"
              "QMenu::item:selected { background: %8; color: %1; }"
              "QDialog { background: %3; color: %1; }"
              "QListWidget {"

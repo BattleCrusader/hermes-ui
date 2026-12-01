@@ -295,7 +295,9 @@ MainWindow::MainWindow(ThemeMode mode, bool enable_streaming, QWidget* parent)
     sidebar_->SetSnapshot(*snapshot);
     sidebar_->SetActiveIndex(supervisor_.active_index());
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model);
+                               snapshot->model,
+                               snapshot->model_catalog_serial,
+                               snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
                         snapshot->usage.context_max);
@@ -1992,11 +1994,27 @@ void MainWindow::SendEditedPrompt(const QString& text, qint64 user_row_id) {
       }
     }
   }
+  // The rewind is a real cut and the gateway no longer asks for consent, so
+  // the shell asks. Losing the whole transcript and archiving turns the user
+  // may still want are the two cases worth stopping for.
   const PromptTruncation truncation =
       ComputePromptTruncation(user_rows, user_row_id);
-  supervisor_.SendPromptAt(supervisor_.active_index(), trimmed, user_row_id,
-                           truncation.confirm_empty_truncate,
-                           truncation.confirm_deep_truncate);
+  if (truncation.confirm_empty_truncate ||
+      truncation.confirm_deep_truncate) {
+    const QString question =
+        truncation.confirm_empty_truncate
+            ? QStringLiteral(
+                  "This rewinds the whole chat: every message is replaced by "
+                  "the one you are sending. Continue?")
+            : QStringLiteral(
+                  "This rewinds the chat and archives the turns after this "
+                  "message. Continue?");
+    if (QMessageBox::question(this, QStringLiteral("Rewind chat"), question) !=
+        QMessageBox::Yes) {
+      return;
+    }
+  }
+  supervisor_.SendPromptAt(supervisor_.active_index(), trimmed, user_row_id);
 }
 
 QStringList MainWindow::ShortcutAudit() const {
@@ -3828,7 +3846,9 @@ void MainWindow::ActivateProfile(int index) {
     sidebar_->SetSnapshot(*snapshot);
     sidebar_->SetActiveIndex(index);
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model);
+                               snapshot->model,
+                               snapshot->model_catalog_serial,
+                               snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
                         snapshot->usage.context_max);
@@ -3901,7 +3921,9 @@ void MainWindow::Refresh() {
     sidebar_->SetSnapshot(*snapshot);
     RefreshSidebarProjectRows();
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model);
+                               snapshot->model,
+                               snapshot->model_catalog_serial,
+                               snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
                         snapshot->usage.context_max);
@@ -5977,10 +5999,21 @@ void MainWindow::ApplyRunIndicators(const ProfileSnapshot& snapshot) {
   sidebar_->SetRunning(running, running_session_id);
   status_bar_->SetWorkState(selected_running, started,
                             PendingQueueCount(snapshot));
+  // A Stop settles in the worker without a gateway event, so the work timer
+  // simply disappears. Say what happened once, on the transition.
+  const QString previous_status =
+      last_status_text_.value(snapshot.name, QString());
+  if (snapshot.status_text == QStringLiteral("stopped") &&
+      previous_status != snapshot.status_text) {
+    status_bar_->ShowTransient(QStringLiteral("Stopped"), 2000);
+  }
+  last_status_text_.insert(snapshot.name, snapshot.status_text);
 
-  if (snapshot.slash_catalog_serial != last_slash_catalog_serial_ &&
+  if (snapshot.slash_catalog_serial !=
+          last_slash_catalog_serial_.value(snapshot.name, -1) &&
       !snapshot.slash_commands.empty()) {
-    last_slash_catalog_serial_ = snapshot.slash_catalog_serial;
+    last_slash_catalog_serial_.insert(snapshot.name,
+                                      snapshot.slash_catalog_serial);
     std::vector<SlashCommand> commands;
     commands.reserve(snapshot.slash_commands.size());
     for (const SlashEntry& entry : snapshot.slash_commands) {

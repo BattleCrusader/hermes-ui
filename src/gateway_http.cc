@@ -13,7 +13,12 @@
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
+
+#include <algorithm>
+#include <functional>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace hermes::ui {
 namespace {
@@ -74,8 +79,14 @@ bool GatewayHttp::MintTicket(QString* ticket, QString* error) {
 }
 
 void GatewayHttp::Abort() {
-  if (active_reply_ != nullptr) {
-    active_reply_->abort();
+  // abort() can deliver finished() synchronously, and those handlers drop the
+  // reply from active_replies_, so walk a copy rather than the vector they
+  // edit.
+  const std::vector<QNetworkReply*> replies = active_replies_;
+  for (QNetworkReply* reply : replies) {
+    if (reply != nullptr) {
+      reply->abort();
+    }
   }
 }
 
@@ -106,16 +117,14 @@ GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
   } else {
     reply = manager_->sendCustomRequest(request, method, body);
   }
-  active_reply_ = reply;
+  active_replies_.push_back(reply);
   QEventLoop loop;
   QTimer timeout;
   QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
   QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
   timeout.start(timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs);
   loop.exec();
-  if (active_reply_ == reply) {
-    active_reply_ = nullptr;
-  }
+  std::erase(active_replies_, reply);
 
   if (!reply->isFinished()) {
     reply->abort();
@@ -124,6 +133,115 @@ GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
     return result;
   }
 
+  return ReadReply(reply, parse_json);
+}
+
+void GatewayHttp::GetJsonBatch(const QStringList& paths,
+                               const GetJsonCallback& on_result,
+                               int timeout_ms) {
+  if (paths.isEmpty() || !on_result) {
+    return;
+  }
+  struct Batch {
+    QEventLoop loop;
+    int remaining = 0;
+    // Once this call returns, a late reply must not reach the caller's
+    // callback: its locals (page state, captured vectors) are gone.
+    bool stopped = false;
+    std::vector<QNetworkReply*> replies;
+  };
+  auto batch = std::make_shared<Batch>();
+  // Which paths already produced a result, so a timeout can still report the
+  // ones that never answered: a page counts answers to know it is done.
+  auto answered = std::make_shared<std::vector<bool>>(paths.size(), false);
+  // Mutable so a 401 can re-issue the same path after minting a fresh ticket.
+  auto start = std::make_shared<std::function<void(int, bool)>>();
+  *start = [this, batch, answered, on_result, start, paths](int index,
+                                                            bool retried) {
+    QString ticket;
+    QString ticket_error;
+    if (!MintTicket(&ticket, &ticket_error)) {
+      (*answered)[index] = true;
+      on_result(index, false, QJsonDocument(), ticket_error);
+      if (--batch->remaining <= 0) {
+        batch->loop.quit();
+      }
+      return;
+    }
+    QNetworkRequest request(
+        ScopedUrl(endpoint_, profile_name_, paths.at(index)));
+    request.setRawHeader("Accept", "application/json");
+    request.setRawHeader("X-Hermes-Gateway-Ticket", ticket.toUtf8());
+    QNetworkReply* reply = manager_->get(request);
+    batch->replies.push_back(reply);
+    active_replies_.push_back(reply);
+    QObject::connect(
+        reply, &QNetworkReply::finished, &batch->loop,
+        [this, batch, answered, reply, index, retried, on_result, start]() {
+          std::erase(active_replies_, reply);
+          if (batch->stopped) {
+            return;
+          }
+          const Result result = ReadReply(reply);
+          // Tickets are single use: a 401 means this one was spent or the
+          // gateway instance moved, so retry the path once with a fresh one.
+          if (result.status == 401 && !retried) {
+            (*start)(index, true);
+            return;
+          }
+          (*answered)[index] = true;
+          on_result(index, result.ok, result.document, result.error);
+          if (--batch->remaining <= 0) {
+            batch->loop.quit();
+          }
+        });
+  };
+
+  batch->remaining = static_cast<int>(paths.size());
+  for (int i = 0; i < paths.size(); ++i) {
+    (*start)(i, false);
+  }
+  QTimer timeout;
+  timeout.setSingleShot(true);
+  QObject::connect(&timeout, &QTimer::timeout, &batch->loop,
+                   [batch]() { batch->loop.quit(); });
+  timeout.start(timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs);
+  batch->loop.exec();
+
+  // Anything still in flight timed out or was aborted at shutdown. Detach and
+  // cancel it so its callback cannot run after this function returns.
+  batch->stopped = true;
+  for (QNetworkReply* reply : batch->replies) {
+    // A reply leaves active_replies_ as soon as it finishes, and finishing also
+    // schedules its deletion; touching it now would reach freed memory.
+    if (std::find(active_replies_.begin(), active_replies_.end(), reply) ==
+        active_replies_.end()) {
+      continue;
+    }
+    QObject::disconnect(reply, nullptr, &batch->loop, nullptr);
+    std::erase(active_replies_, reply);
+    if (!reply->isFinished()) {
+      reply->abort();
+    }
+    reply->deleteLater();
+  }
+  // Report the paths that never landed. Without this a timed-out page would
+  // wait for an answer that is not coming and keep rendering "Loading…".
+  for (int i = 0; i < static_cast<int>(answered->size()); ++i) {
+    if (!(*answered)[i]) {
+      (*answered)[i] = true;
+      on_result(i, false, QJsonDocument(),
+                QStringLiteral("gateway request timed out"));
+    }
+  }
+  // The re-issuing lambda holds a reference to itself so a 401 can retry the
+  // same path; drop it now that no reply can call back.
+  *start = nullptr;
+}
+
+GatewayHttp::Result GatewayHttp::ReadReply(QNetworkReply* reply,
+                                            bool parse_json) {
+  Result result;
   // Shutdown aborts the in-flight request from the worker's nested event loop.
   // Reading an aborted reply logs "device not open"; the cancellation is
   // already the result we want.

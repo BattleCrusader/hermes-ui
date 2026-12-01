@@ -10,18 +10,13 @@
 
 namespace hermes::ui {
 
-// Builds `prompt.submit` params. A rewind/edit/regenerate submit must say so:
-// `confirm_truncate` is the gateway's permission to drop history, and the row
-// id names the user turn to truncate BEFORE (target turn and everything after).
-// Empty-history and deep (archiving later user turns) cuts each carry their
-// own confirmation bit, so a stray row id can never delete more than the user
-// confirmed from the transcript UI.
+// Builds `prompt.submit` params. A rewind/edit/regenerate is NOT expressed
+// here: the gateway retired the truncation params on submit, so the cut is a
+// fenced `session.mutate operation="rewind"` and the edited prompt is an
+// ordinary submit afterwards.
 QJsonObject BuildPromptSubmitParams(const QString& session_id,
                                     const QString& text, const QString& profile,
                                     const QString& submission_id,
-                                    qint64 truncate_before_row_id = 0,
-                                    bool confirm_empty_truncate = false,
-                                    bool confirm_deep_truncate = false,
                                     bool queued = false);
 
 // The gateway queues one attachment verb at a time: images and PDFs have
@@ -60,7 +55,8 @@ struct PromptTruncation {
 
 // Classifies a rewind against the session's user-row order. Dropping the first
 // user turn empties history; dropping one with later user turns archives a deep
-// tail. Both need explicit confirmation in `prompt.submit`.
+// tail. The gateway no longer asks for these confirmations on submit, so the
+// shell asks the user itself before it sends the rewind.
 PromptTruncation ComputePromptTruncation(
     const std::vector<qint64>& user_row_ids, qint64 target_row_id);
 

@@ -138,6 +138,8 @@ class PreferencesTest : public QObject {
   void notificationPromptSummaryKeepsTheOpeningPrompt();
   void turnOutcomeSeparatesSyncErrorsFromTurnFailures();
   void startedAdmissionOwnsRunStatus();
+  void settledStopOwnsTheStatus();
+  void cancelledTurnTailIsDiscarded();
   void completionTransitionFollowsItsSession();
   void backgroundTurnCompletionQueuesOneNoticePerTurn();
   void subagentEventsBuildALiveDelegationTree();
@@ -161,6 +163,7 @@ class PreferencesTest : public QObject {
   void sessionSearchBarFindsAndOpensSessions();
   void modelVisibilityFiltersPickerAndPersists();
   void modelVisibilityProviderToggleSelectsGroup();
+  void modelVisibilityRefreshRebuildsInPlace();
   void projectsParseListTreeAndMutators();
   void promptHistoryEditsQueuedAndSteeredEntries();
   void promptHistorySendsLocalAndServerQueuesAsNewPrompts();
@@ -2638,6 +2641,79 @@ void PreferencesTest::modelVisibilityProviderToggleSelectsGroup() {
   dialog->deleteLater();
 }
 
+void PreferencesTest::modelVisibilityRefreshRebuildsInPlace() {
+  hermes::ui::SetNativePref(QStringLiteral("native.model_visibility"),
+                            QString());
+  hermes::ui::Composer composer(hermes::ui::Theme::Light());
+  hermes::ui::ModelProvider first;
+  first.name = QStringLiteral("Provider One");
+  first.slug = QStringLiteral("p1");
+  first.models = {QStringLiteral("m1"), QStringLiteral("m2")};
+  composer.SetModelCatalog({first}, QStringLiteral("p1"), QStringLiteral("m1"),
+                           /*catalog_serial=*/1);
+  composer.resize(600, 400);
+  composer.show();
+  QDialog* dialog = composer.ShowModelVisibilityDialogForTest();
+  dialog->show();
+  QTest::qWait(50);
+  auto* refresh =
+      dialog->findChild<QPushButton*>(QStringLiteral("modelVisibilityRefresh"));
+  QVERIFY(refresh != nullptr);
+  auto* status =
+      dialog->findChild<QLabel*>(QStringLiteral("modelVisibilityStatus"));
+  QVERIFY(status != nullptr);
+  QCOMPARE(status->text(), QStringLiteral("1 providers \u00b7 2 models"));
+
+  bool refreshed = false;
+  composer.on_refresh_models = [&refreshed]() { refreshed = true; };
+  auto* m2 =
+      dialog->findChild<QCheckBox*>(QStringLiteral("modelVisibility_p1_m2"));
+  QVERIFY(m2 != nullptr);
+  m2->setChecked(false);
+  refresh->click();
+  QVERIFY(refreshed);
+  QVERIFY(!refresh->isEnabled());
+
+  // A catalog answer lands on the dialog that asked for it: the list is
+  // rebuilt in place, the wait ends, and the tick the reader just cleared
+  // survives the rebuild even though it was never saved.
+  hermes::ui::ModelProvider second;
+  second.name = QStringLiteral("Provider Two");
+  second.slug = QStringLiteral("p2");
+  second.models = {QStringLiteral("m3"), QStringLiteral("m4")};
+  composer.SetModelCatalog({first, second}, QStringLiteral("p1"),
+                           QStringLiteral("m1"),
+                           /*catalog_serial=*/2);
+  QVERIFY(dialog->isVisible());
+  QVERIFY(refresh->isEnabled());
+  QCOMPARE(refresh->text(), QStringLiteral("Refresh models"));
+  QCOMPARE(status->text(), QStringLiteral("2 providers \u00b7 4 models"));
+  QVERIFY(dialog->findChild<QCheckBox*>(
+              QStringLiteral("modelVisibilityProvider_p2")) != nullptr);
+  QCOMPARE(dialog->findChild<QCheckBox*>(
+               QStringLiteral("modelVisibility_p1_m2"))
+               ->checkState(),
+           Qt::Unchecked);
+
+  // An answer to an older read must not clear the wait for the newer one.
+  refreshed = false;
+  refresh->click();
+  QVERIFY(refreshed);
+  composer.SetModelCatalog({first, second}, QStringLiteral("p1"),
+                           QStringLiteral("m1"),
+                           /*catalog_serial=*/1);
+  QVERIFY(!refresh->isEnabled());
+
+  // A failed rebuild ends the wait too, or Refresh would hang forever.
+  composer.SetModelCatalog({first, second}, QStringLiteral("p1"),
+                           QStringLiteral("m1"), /*catalog_serial=*/3,
+                           QStringLiteral("gateway offline"));
+  QVERIFY(refresh->isEnabled());
+  QCOMPARE(status->text(),
+           QStringLiteral("Catalog refresh failed: gateway offline"));
+  dialog->deleteLater();
+}
+
 void PreferencesTest::projectsParseListTreeAndMutators() {
   using hermes::ui::ArtifactsWorkingDirectory;
   using hermes::ui::BuildProjectCreateParams;
@@ -3399,7 +3475,7 @@ void PreferencesTest::promptHistoryEditsAndCancelsServerQueue() {
   QVERIFY(!normal.contains(QStringLiteral("queued")));
   const QJsonObject queued_submit = hermes::ui::BuildPromptSubmitParams(
       QStringLiteral("s1"), QStringLiteral("run after"), QStringLiteral("work"),
-      QStringLiteral("submission-2"), 0, false, false, true);
+      QStringLiteral("submission-2"), true);
   QCOMPARE(queued_submit.value(QStringLiteral("queued")).toBool(), true);
 }
 
@@ -4861,6 +4937,52 @@ void PreferencesTest::turnOutcomeSeparatesSyncErrorsFromTurnFailures() {
   QVERIFY(!streaming.messages.back().streaming);
   QVERIFY(streaming.turn_failed);
   QCOMPARE(streaming.turn_error_text, QStringLiteral("stream lost"));
+}
+
+void PreferencesTest::cancelledTurnTailIsDiscarded() {
+  using hermes::ui::DropCancelledTurnFrame;
+  using hermes::ui::IsLiveTurnEvent;
+
+  QVERIFY(IsLiveTurnEvent(QStringLiteral("message.start")));
+  QVERIFY(IsLiveTurnEvent(QStringLiteral("message.delta")));
+  QVERIFY(IsLiveTurnEvent(QStringLiteral("tool.result")));
+  QVERIFY(!IsLiveTurnEvent(QStringLiteral("message.complete")));
+  QVERIFY(!IsLiveTurnEvent(QStringLiteral("session.info")));
+
+  // Nothing is dropped before a stop settles.
+  QVERIFY(!DropCancelledTurnFrame(false, 7, true, 7));
+  // Tail frames of the cancelled claim are dropped, with or without the stamp
+  // the gateway usually attaches.
+  QVERIFY(DropCancelledTurnFrame(true, 7, true, 7));
+  QVERIFY(DropCancelledTurnFrame(true, 7, false, 0));
+  // A frame naming a newer claim is real work again: the gateway started the
+  // prompt the user sent after the stop.
+  QVERIFY(!DropCancelledTurnFrame(true, 7, true, 8));
+}
+
+void PreferencesTest::settledStopOwnsTheStatus() {
+  using hermes::ui::ApplyRunningSnapshot;
+  using hermes::ui::BeginTurn;
+  using hermes::ui::ProfileSnapshot;
+
+  // A stop that settled locally (no gateway settlement) leaves the chat idle.
+  ProfileSnapshot snapshot;
+  snapshot.selected_session_id = QStringLiteral("session-a");
+  BeginTurn(&snapshot, QStringLiteral("count the files"));
+  snapshot.running = false;
+  snapshot.running_session_id.clear();
+  snapshot.status_text = QStringLiteral("stopped");
+
+  // The `session.info running:false` the interrupt provokes arrives after the
+  // settle; it must not launder "stopped" back into "ready".
+  ApplyRunningSnapshot(&snapshot, false);
+  QVERIFY(!snapshot.running);
+  QCOMPARE(snapshot.status_text, QStringLiteral("stopped"));
+
+  // The next turn takes the chat back to "working".
+  ApplyRunningSnapshot(&snapshot, true);
+  QVERIFY(snapshot.running);
+  QCOMPARE(snapshot.status_text, QStringLiteral("working"));
 }
 
 void PreferencesTest::startedAdmissionOwnsRunStatus() {

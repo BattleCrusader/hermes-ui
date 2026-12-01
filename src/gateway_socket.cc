@@ -183,8 +183,19 @@ void GatewaySocket::OnTextMessage(const QString& message) {
     const bool settled_interrupt =
         method == QStringLiteral("session.interrupt") &&
         message.contains(QStringLiteral("stale_generation"));
+    // A slash or catalog keyed to a session the gateway does not hold is
+    // rejected and immediately retried on the live id (see ProfileWorker), so
+    // the first attempt is expected, not a failure worth a warning.
+    const bool retried_on_live_session =
+        (method == QStringLiteral("commands.catalog") ||
+         method == QStringLiteral("slash.exec") ||
+         method == QStringLiteral("command.dispatch")) &&
+        (message.contains(QStringLiteral("not_found")) ||
+         message.contains(QStringLiteral("invalid_params")));
     if (settled_interrupt) {
       qInfo("interrupt settled before it landed id=%d", id);
+    } else if (retried_on_live_session) {
+      qInfo("retrying %s on a live session id=%d", qUtf8Printable(method), id);
     } else {
       qWarning("rpc error id=%d method=%s message=%s data=%s", id,
                qUtf8Printable(method), qUtf8Printable(message),
@@ -299,35 +310,35 @@ int GatewaySocket::Request(const QString& method, const QJsonObject& params) {
   return id;
 }
 
-void GatewaySocket::ResumeSession(const QString& session_id) {
+int GatewaySocket::ResumeSession(const QString& session_id) {
   QJsonObject params;
   params.insert(QStringLiteral("session_id"), session_id);
   if (!profile_name_.isEmpty()) {
     params.insert(QStringLiteral("profile"), profile_name_);
   }
-  Request(QStringLiteral("session.resume"), params);
+  return Request(QStringLiteral("session.resume"), params);
 }
 
 int GatewaySocket::SendPrompt(const QString& session_id, const QString& text,
                               bool queued) {
   const QJsonObject params = BuildPromptSubmitParams(
       session_id, text, profile_name_,
-      QUuid::createUuid().toString(QUuid::WithoutBraces), 0, false, false,
-      queued);
+      QUuid::createUuid().toString(QUuid::WithoutBraces), queued);
   return Request(QStringLiteral("prompt.submit"), params);
 }
 
-int GatewaySocket::SendPromptAt(const QString& session_id, const QString& text,
-                                qint64 truncate_before_row_id,
-                                bool confirm_empty_truncate,
-                                bool confirm_deep_truncate) {
-  // The canonical owner admits identified input; the desktop mints this per
-  // send so a retry cannot create a second turn.
-  const QJsonObject params = BuildPromptSubmitParams(
-      session_id, text, profile_name_,
-      QUuid::createUuid().toString(QUuid::WithoutBraces),
-      truncate_before_row_id, confirm_empty_truncate, confirm_deep_truncate);
-  return Request(QStringLiteral("prompt.submit"), params);
+int GatewaySocket::RewindSession(const QString& session_id,
+                                 qint64 target_message_id,
+                                 int expected_revision,
+                                 int expected_generation) {
+  // An edit or a regenerate used to travel as truncation parameters on
+  // `prompt.submit`. That spelling is retired (the params are refused as
+  // unknown), so the cut is the canonical fenced mutation and the edited
+  // prompt is submitted afterwards as an ordinary prompt.
+  return SessionMutate(session_id, QStringLiteral("rewind"),
+                       QJsonObject{{QStringLiteral("target_message_id"),
+                                    static_cast<double>(target_message_id)}},
+                       expected_revision, expected_generation);
 }
 
 int GatewaySocket::InterruptSession(const QString& session_id,
@@ -367,21 +378,33 @@ int GatewaySocket::RequestRpc(const QString& method,
   return Request(method, params);
 }
 
-int GatewaySocket::FetchCommandCatalog(const QString& session_id) {
+int GatewaySocket::FetchCommandCatalog(const QString& session_id,
+                                       bool include_profile) {
   QJsonObject params;
   if (!session_id.isEmpty()) {
     params.insert(QStringLiteral("session_id"), session_id);
+  }
+  // The catalog is read from the profile's home, so name it exactly as
+  // `session.resume` and `prompt.submit` do. A new chat has no session id yet,
+  // and without the profile the gateway answered for its own launch home.
+  // The gateway wants the bare profile name and refuses (`profile_mismatch`)
+  // rather than guessing, so the caller retries without it on that error.
+  if (include_profile && !profile_name_.isEmpty()) {
+    params.insert(QStringLiteral("profile"), profile_name_);
   }
   return Request(QStringLiteral("commands.catalog"), params);
 }
 
 int GatewaySocket::CreateSession(const QString& request_id,
-                                 const QString& cwd) {
+                                 const QString& cwd,
+                                 const QString& provider,
+                                 const QString& model) {
   const QString key = request_id.isEmpty()
                           ? QUuid::createUuid().toString(QUuid::WithoutBraces)
                           : request_id;
   return Request(QStringLiteral("session.create"),
-                 BuildSessionCreateParams(profile_name_, key, cwd));
+                 BuildSessionCreateParams(profile_name_, key, cwd, provider,
+                                          model));
 }
 
 int GatewaySocket::SessionMutate(const QString& session_id,

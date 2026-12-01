@@ -256,6 +256,17 @@ bool Supervisor::StartRelay(Entry* entry) {
   entry->relay_thread = new QThread();
   entry->relay = new InterruptRelay(HermesHome(), entry->name, endpoint_);
   entry->relay->moveToThread(entry->relay_thread);
+  // The relay is the only part of a Stop that actually talks to the gateway;
+  // hand its completion back to the worker so the cancelled chat can settle
+  // (composer back to Send, status "stopped") without waiting for an event the
+  // interrupted turn may never emit.
+  ProfileWorker* worker = entry->worker;
+  if (worker != nullptr) {
+    QObject::connect(entry->relay, &InterruptRelay::Stopped, worker,
+                     [worker](const QString& session_id) {
+                       worker->SettleStop(session_id);
+                     });
+  }
   entry->relay_thread->start();
   QMetaObject::invokeMethod(entry->relay, "Start", Qt::QueuedConnection);
   return true;
@@ -730,18 +741,15 @@ void Supervisor::SendPromptWithAttachments(int index, const QString& text,
 }
 
 void Supervisor::SendPromptAt(int index, const QString& text,
-                              qint64 truncate_row_id,
-                              bool confirm_empty_truncate,
-                              bool confirm_deep_truncate) {
+                              qint64 rewind_row_id) {
   if (index < 0 || index >= profile_count()) {
     return;
   }
   ProfileWorker* worker = entries_[static_cast<std::size_t>(index)].worker;
   if (worker != nullptr) {
-    QMetaObject::invokeMethod(
-        worker, "SendPromptAt", Qt::QueuedConnection, Q_ARG(QString, text),
-        Q_ARG(qint64, truncate_row_id), Q_ARG(bool, confirm_empty_truncate),
-        Q_ARG(bool, confirm_deep_truncate));
+    QMetaObject::invokeMethod(worker, "SendPromptAt", Qt::QueuedConnection,
+                              Q_ARG(QString, text),
+                              Q_ARG(qint64, rewind_row_id));
   }
 }
 
@@ -771,6 +779,14 @@ void Supervisor::Interrupt(int index) {
       snapshot == nullptr ? QString() : snapshot->selected_session_id;
   const int generation =
       entry.worker == nullptr ? -1 : entry.worker->ExecutionGeneration();
+  // The relay interrupts on its own thread; the worker only owns what is on
+  // screen. Tell it a stop is under way first, so the composer and status bar
+  // react instantly and a relay that never answers cannot strand the chat.
+  if (entry.worker != nullptr) {
+    QMetaObject::invokeMethod(entry.worker, "NoteStopRequested",
+                              Qt::QueuedConnection,
+                              Q_ARG(QString, session_id));
+  }
   if (!session_id.isEmpty() && StartRelay(&entry)) {
     // Capture the claim identity now, on the UI thread. The relay must not
     // read it later from a worker that may still be blocked in REST work; a
@@ -796,6 +812,11 @@ void Supervisor::Stop(int index) {
       snapshot == nullptr ? QString() : snapshot->selected_session_id;
   const int generation =
       entry.worker == nullptr ? -1 : entry.worker->ExecutionGeneration();
+  if (entry.worker != nullptr) {
+    QMetaObject::invokeMethod(entry.worker, "NoteStopRequested",
+                              Qt::QueuedConnection,
+                              Q_ARG(QString, session_id));
+  }
   if (!session_id.isEmpty() && StartRelay(&entry)) {
     // Capture both the session and its claim generation before the worker can
     // move on. The relay sends `session.interrupt` then `process.stop` for this

@@ -27,7 +27,9 @@ void AddProfile(QJsonObject* params, const QString& profile) {
 
 QJsonObject BuildSessionCreateParams(const QString& profile,
                                      const QString& request_id,
-                                     const QString& cwd) {
+                                     const QString& cwd,
+                                     const QString& provider,
+                                     const QString& model) {
   QJsonObject params{{QStringLiteral("source"), QStringLiteral("gui")}};
   if (!request_id.isEmpty()) {
     params.insert(QStringLiteral("request_id"), request_id);
@@ -35,6 +37,15 @@ QJsonObject BuildSessionCreateParams(const QString& profile,
   if (!cwd.trimmed().isEmpty()) {
     params.insert(QStringLiteral("cwd"), cwd);
     params.insert(QStringLiteral("cwd_explicit"), true);
+  }
+  // A pick made before the chat exists has no session to mutate yet, so the
+  // create is the only chance to carry it. Both halves go together: a model
+  // without its provider is resolved against the profile's configured one.
+  if (!model.isEmpty()) {
+    params.insert(QStringLiteral("model"), model);
+    if (!provider.isEmpty()) {
+      params.insert(QStringLiteral("provider"), provider);
+    }
   }
   AddProfile(&params, profile);
   return params;

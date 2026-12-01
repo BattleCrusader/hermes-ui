@@ -20,9 +20,15 @@ struct SessionMutationSpec {
 // Canonical `session.create` is idempotent per `request_id`, so a retried
 // create returns the first session instead of a duplicate. The canonical
 // owner rejects the legacy `idempotency_key` field as unknown.
+// `model`/`provider` pin the pick made in a fresh-chat composer. A model is a
+// session property the gateway resolves at turn time, so a create that omits
+// them starts the chat on the profile default no matter what the composer
+// showed. Empty means "inherit the profile default".
 QJsonObject BuildSessionCreateParams(const QString& profile,
                                      const QString& request_id,
-                                     const QString& cwd = QString());
+                                     const QString& cwd = QString(),
+                                     const QString& provider = QString(),
+                                     const QString& model = QString());
 
 // Revision/generation-fenced canonical mutation.
 QJsonObject BuildSessionMutateParams(const QString& session_id,

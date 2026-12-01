@@ -1737,7 +1737,7 @@ void ChatViewTest::userPromptKeepsListMarkers() {
   // trimmed before this point.
   const QJsonObject params = hermes::ui::BuildPromptSubmitParams(
       QStringLiteral("session"), list, QStringLiteral("default"),
-      QStringLiteral("submission"), 0, false, false, false);
+      QStringLiteral("submission"));
   QCOMPARE(params.value(QStringLiteral("text")).toString(), list);
 }
 
@@ -1915,23 +1915,27 @@ void ChatViewTest::promptSubmitTruncationIsExplicit() {
   const QJsonObject ordinary = hermes::ui::BuildPromptSubmitParams(
       QStringLiteral("s1"), QStringLiteral("hello"), QStringLiteral("p"),
       QStringLiteral("sub1"));
-  QVERIFY(!ordinary.contains(QStringLiteral("confirm_truncate")));
-  QVERIFY(!ordinary.contains(QStringLiteral("truncate_before_row_id")));
-
-  const QJsonObject edit = hermes::ui::BuildPromptSubmitParams(
-      QStringLiteral("s1"), QStringLiteral("fixed"), QStringLiteral("p"),
-      QStringLiteral("sub2"), 77, false, true);
-  QCOMPARE(edit.value(QStringLiteral("confirm_truncate")).toBool(), true);
-  QCOMPARE(edit.value(QStringLiteral("truncate_before_row_id")).toInt(), 77);
-  QVERIFY(!edit.contains(QStringLiteral("confirm_empty_truncate")));
-  QCOMPARE(edit.value(QStringLiteral("confirm_deep_truncate")).toBool(), true);
-
-  const QJsonObject first = hermes::ui::BuildPromptSubmitParams(
-      QStringLiteral("s1"), QStringLiteral("first"), QString(), QString(), 12,
-      true, false);
-  QCOMPARE(first.value(QStringLiteral("confirm_empty_truncate")).toBool(),
-           true);
-  QVERIFY(!first.contains(QStringLiteral("profile")));
+  QCOMPARE(ordinary.value(QStringLiteral("session_id")).toString(),
+           QStringLiteral("s1"));
+  QCOMPARE(ordinary.value(QStringLiteral("text")).toString(),
+           QStringLiteral("hello"));
+  QCOMPARE(ordinary.value(QStringLiteral("profile")).toString(),
+           QStringLiteral("p"));
+  QVERIFY(!ordinary.contains(QStringLiteral("queued")));
+  // A rewind is `session.mutate operation="rewind"`; submit must never carry
+  // the retired truncation parameters (the gateway refuses them as unknown
+  // keys, which silently lost every edit and regenerate).
+  for (const char* retired :
+       {"confirm_truncate", "truncate_before_row_id",
+        "confirm_empty_truncate", "confirm_deep_truncate",
+        "truncate_before_user_ordinal", "truncate_before_message_id"}) {
+    QVERIFY2(!ordinary.contains(QString::fromLatin1(retired)), retired);
+  }
+  const QJsonObject queued = hermes::ui::BuildPromptSubmitParams(
+      QStringLiteral("s1"), QStringLiteral("later"), QString(), QString(),
+      true);
+  QCOMPARE(queued.value(QStringLiteral("queued")).toBool(), true);
+  QVERIFY(!queued.contains(QStringLiteral("profile")));
 
   const std::vector<qint64> rows = {10, 20, 30};
   const auto first_turn = hermes::ui::ComputePromptTruncation(rows, 10);

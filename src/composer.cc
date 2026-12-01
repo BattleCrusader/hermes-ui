@@ -203,7 +203,9 @@ Composer::~Composer() {
 }
 
 void Composer::SetModelCatalog(const std::vector<ModelProvider>& providers,
-                               const QString& provider, const QString& model) {
+                               const QString& provider, const QString& model,
+                               int catalog_serial,
+                               const QString& catalog_error) {
   providers_ = providers;
   provider_ = provider;
   if (!model.isEmpty()) {
@@ -211,10 +213,33 @@ void Composer::SetModelCatalog(const std::vector<ModelProvider>& providers,
   } else {
     UpdateModelChip();
   }
-  if (model_refresh_pending_ && model_visibility_dialog_) {
-    model_refresh_pending_ = false;
-    model_refresh_completed_ = true;
-    model_visibility_dialog_->reject();
+  model_catalog_serial_ = catalog_serial;
+  if (model_visibility_dialog_ != nullptr) {
+    const bool refreshed =
+        model_refresh_pending_ && catalog_serial > model_refresh_serial_;
+    if (refreshed) {
+      model_refresh_pending_ = false;
+      if (model_visibility_refresh_ != nullptr) {
+        model_visibility_refresh_->setEnabled(true);
+        model_visibility_refresh_->setText(QStringLiteral("Refresh models"));
+      }
+    }
+    // Fill the open list in place: rejecting the dialog on every catalog answer
+    // made Refresh look like it did nothing at all.
+    PopulateModelVisibility();
+    if (refreshed && model_visibility_status_ != nullptr) {
+      int models = 0;
+      for (const ModelProvider& entry : providers_) {
+        models += static_cast<int>(entry.models.size());
+      }
+      model_visibility_status_->setText(
+          catalog_error.isEmpty()
+              ? QStringLiteral("%1 providers \u00b7 %2 models")
+                    .arg(providers_.size())
+                    .arg(models)
+              : QStringLiteral("Catalog refresh failed: %1")
+                    .arg(catalog_error));
+    }
   }
   update();
 }
@@ -223,6 +248,33 @@ void Composer::SetHiddenModels(const QSet<QString>& hidden) {
   hidden_models_ = hidden;
   update();
 }
+
+namespace {
+
+// Provider header + model boxes. The header tri-state is derived from the
+// boxes, so it is re-synced after any toggle instead of being stored.
+struct VisibilityGroup {
+  QCheckBox* header = nullptr;
+  std::vector<QCheckBox*> boxes;
+};
+
+void SyncVisibilityHeader(const VisibilityGroup& group) {
+  int checked = 0;
+  for (QCheckBox* box : group.boxes) {
+    if (box->isChecked()) {
+      ++checked;
+    }
+  }
+  const Qt::CheckState state =
+      checked == 0 ? Qt::Unchecked
+      : checked == static_cast<int>(group.boxes.size()) ? Qt::Checked
+                                                        : Qt::PartiallyChecked;
+  if (group.header->checkState() != state) {
+    group.header->setCheckState(state);
+  }
+}
+
+}  // namespace
 
 QDialog* Composer::BuildModelVisibilityDialog() {
   auto* dialog = new QDialog(this);
@@ -248,9 +300,10 @@ QDialog* Composer::BuildModelVisibilityDialog() {
           "QWidget#modelVisibilityContent { background: %1; }"
           "QLabel { color: %2; }"
           "QLabel#modelVisibilityHint { color: %3; }"
-          "QCheckBox { color: %2; spacing: 10px; min-height: 22px; }"
-          "QCheckBox::indicator { width: 18px; height: 18px; "
-          "border: 1px solid %5; border-radius: 5px; background: %4; }"
+          "QLabel#modelVisibilityStatus { color: %3; }"
+          "QCheckBox { color: %2; spacing: 8px; min-height: 20px; }"
+          "QCheckBox::indicator { width: 13px; height: 13px; "
+          "border: 1px solid %5; border-radius: 3px; background: %4; }"
           "QToolButton { color: %3; background: transparent; border: none; "
           "padding: 0; }"
           "QCheckBox::indicator:hover { border-color: %7; }"
@@ -261,6 +314,7 @@ QDialog* Composer::BuildModelVisibilityDialog() {
           "QPushButton { background: %4; color: %2; border: 1px solid %5; "
           "border-radius: 8px; padding: 6px 12px; }"
           "QPushButton:hover { background: %6; }"
+          "QPushButton:disabled { color: %3; }"
           "QPushButton#modelVisibilitySave { background: %7; color: white; "
           "border-color: %7; }")
           .arg(theme_.surface.name(), theme_.foreground.name(),
@@ -298,37 +352,118 @@ QDialog* Composer::BuildModelVisibilityDialog() {
   auto* form = new QVBoxLayout(content);
   form->setContentsMargins(12, 8, 12, 8);
   form->setSpacing(6);
-  QHash<QString, QCheckBox*> boxes;
-  struct ProviderGroup {
-    QCheckBox* header = nullptr;
-    std::vector<QCheckBox*> boxes;
-  };
-  const auto sync_provider = [](const ProviderGroup& group) {
-    int checked = 0;
-    for (QCheckBox* box : group.boxes) {
-      if (box->isChecked()) {
-        ++checked;
+  scroll->setWidget(content);
+  root->addWidget(scroll);
+
+  auto* status = new QLabel(dialog);
+  status->setObjectName(QStringLiteral("modelVisibilityStatus"));
+  status->setWordWrap(true);
+  root->addWidget(status);
+
+  auto* actions = new QHBoxLayout();
+  auto* show_all = new QPushButton(QStringLiteral("Show all"), dialog);
+  show_all->setObjectName(QStringLiteral("modelVisibilityAll"));
+  actions->addWidget(show_all);
+  auto* refresh = new QPushButton(QStringLiteral("Refresh models"), dialog);
+  refresh->setObjectName(QStringLiteral("modelVisibilityRefresh"));
+  actions->addWidget(refresh);
+  actions->addStretch(1);
+  auto* cancel = new QPushButton(QStringLiteral("Cancel"), dialog);
+  cancel->setObjectName(QStringLiteral("modelVisibilityCancel"));
+  actions->addWidget(cancel);
+  auto* save = new QPushButton(QStringLiteral("Save"), dialog);
+  save->setObjectName(QStringLiteral("modelVisibilitySave"));
+  save->setDefault(true);
+  actions->addWidget(save);
+  root->addLayout(actions);
+
+  model_visibility_dialog_ = dialog;
+  model_visibility_content_ = content;
+  model_visibility_form_ = form;
+  model_visibility_status_ = status;
+  model_visibility_refresh_ = refresh;
+  // Open on the provider the session routes to; the rest stay collapsed.
+  if (model_visibility_open_.isEmpty() && !provider_.isEmpty()) {
+    model_visibility_open_.insert(provider_);
+  }
+
+  QObject::connect(show_all, &QPushButton::clicked, dialog, [this]() {
+    for (QCheckBox* box : model_visibility_boxes_) {
+      box->setChecked(true);
+    }
+    for (const auto& group : model_visibility_groups_) {
+      SyncVisibilityHeader(VisibilityGroup{group.first, group.second});
+    }
+  });
+  QObject::connect(refresh, &QPushButton::clicked, dialog, [this]() {
+    if (!on_refresh_models || model_refresh_pending_) {
+      return;
+    }
+    model_refresh_pending_ = true;
+    model_refresh_serial_ = model_catalog_serial_;
+    model_visibility_refresh_->setEnabled(false);
+    model_visibility_refresh_->setText(QStringLiteral("Refreshing\u2026"));
+    model_visibility_status_->setText(
+        QStringLiteral("Asking the gateway for the provider catalog\u2026"));
+    on_refresh_models();
+  });
+  QObject::connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+  QObject::connect(save, &QPushButton::clicked, dialog, [this, dialog]() {
+    QSet<QString> hidden;
+    for (auto it = model_visibility_boxes_.constBegin();
+         it != model_visibility_boxes_.constEnd(); ++it) {
+      if (!it.value()->isChecked()) {
+        hidden.insert(it.key());
       }
     }
-    const Qt::CheckState state =
-        checked == 0 ? Qt::Unchecked
-        : checked == static_cast<int>(group.boxes.size())
-            ? Qt::Checked
-            : Qt::PartiallyChecked;
-    if (group.header->checkState() != state) {
-      group.header->setCheckState(state);
+    SetHiddenModels(hidden);
+    SetNativePref(QStringLiteral("native.model_visibility"),
+                  FormatHiddenModels(hidden));
+    dialog->accept();
+  });
+  PopulateModelVisibility();
+  return dialog;
+}
+
+void Composer::PopulateModelVisibility() {
+  if (model_visibility_form_ == nullptr) {
+    return;
+  }
+  // A refresh lands while the user may already have toggled boxes and expanded
+  // providers. Capture both before the rows go away so rebuilding is invisible
+  // apart from the new models.
+  QHash<QString, bool> toggled;
+  for (auto it = model_visibility_boxes_.constBegin();
+       it != model_visibility_boxes_.constEnd(); ++it) {
+    toggled.insert(it.key(), it.value()->isChecked());
+  }
+  model_visibility_boxes_.clear();
+  model_visibility_groups_.clear();
+  while (QLayoutItem* item = model_visibility_form_->takeAt(0)) {
+    if (QWidget* widget = item->widget()) {
+      // Disconnect only this window's handlers: rows capture sibling boxes
+      // that are about to go away, but a fully wildcard disconnect would also
+      // tear down the destroyed() hook Qt installs on every child widget.
+      QObject::disconnect(widget, nullptr, this, nullptr);
+      widget->hide();
+      widget->deleteLater();
     }
-  };
-  std::vector<ProviderGroup> provider_groups;
+    delete item;
+  }
+  QDialog* dialog = model_visibility_dialog_;
+  if (dialog == nullptr) {
+    return;
+  }
+
   bool first_provider = true;
   for (const ModelProvider& provider : providers_) {
     if (!first_provider) {
-      form->addSpacing(4);
+      model_visibility_form_->addSpacing(4);
     }
     first_provider = false;
     const QString provider_name =
         provider.name.isEmpty() ? provider.slug : provider.name;
-    auto* header = new QWidget(content);
+    auto* header = new QWidget(model_visibility_content_);
     auto* header_row = new QHBoxLayout(header);
     header_row->setContentsMargins(0, 0, 0, 0);
     header_row->setSpacing(4);
@@ -351,108 +486,82 @@ QDialog* Composer::BuildModelVisibilityDialog() {
         QStringLiteral("All %1 models").arg(provider_name));
     header_row->addWidget(provider_box);
     header_row->addStretch(1);
-    form->addWidget(header);
+    model_visibility_form_->addWidget(header);
 
-    auto* body = new QWidget(content);
+    auto* body = new QWidget(model_visibility_content_);
     body->setObjectName(
         QStringLiteral("modelVisibilityModels_%1").arg(provider.slug));
     auto* body_layout = new QVBoxLayout(body);
     body_layout->setContentsMargins(28, 2, 0, 2);
     body_layout->setSpacing(4);
-    const bool expanded = provider.slug == provider_;
+    const bool expanded = model_visibility_open_.contains(provider.slug);
     body->setVisible(expanded);
-    expand->setText(expanded ? QStringLiteral("▾") : QStringLiteral("▸"));
-    QObject::connect(expand, &QToolButton::clicked, dialog, [body, expand]() {
-      const bool show = !body->isVisible();
-      body->setVisible(show);
-      expand->setText(show ? QStringLiteral("▾") : QStringLiteral("▸"));
-    });
+    expand->setText(expanded ? QStringLiteral("\u25be")
+                             : QStringLiteral("\u25b8"));
+    const QString slug = provider.slug;
+    QObject::connect(expand, &QToolButton::clicked, dialog,
+                     [this, body, expand, slug]() {
+                       const bool show = !body->isVisible();
+                       body->setVisible(show);
+                       expand->setText(show ? QStringLiteral("\u25be")
+                                            : QStringLiteral("\u25b8"));
+                       if (show) {
+                         model_visibility_open_.insert(slug);
+                       } else {
+                         model_visibility_open_.remove(slug);
+                       }
+                     });
 
-    ProviderGroup group;
+    VisibilityGroup group;
     group.header = provider_box;
     for (const QString& model : provider.models) {
       const QString key = ModelVisibilityKey(provider.slug, model);
       auto* box = new QCheckBox(model, body);
       box->setObjectName(
           QStringLiteral("modelVisibility_%1_%2").arg(provider.slug, model));
-      box->setChecked(!hidden_models_.contains(key));
-      boxes.insert(key, box);
+      box->setChecked(toggled.contains(key) ? toggled.value(key)
+                                            : !hidden_models_.contains(key));
+      model_visibility_boxes_.insert(key, box);
       group.boxes.push_back(box);
       body_layout->addWidget(box);
     }
-    form->addWidget(body);
-    sync_provider(group);
-    QObject::connect(
-        provider_box, &QCheckBox::clicked, dialog, [group, sync_provider]() {
-          const bool all_checked = std::all_of(
-              group.boxes.begin(), group.boxes.end(),
-              [](const QCheckBox* box) { return box->isChecked(); });
-          for (QCheckBox* box : group.boxes) {
-            box->setChecked(!all_checked);
-          }
-          sync_provider(group);
-        });
+    model_visibility_form_->addWidget(body);
+    SyncVisibilityHeader(group);
+    QObject::connect(provider_box, &QCheckBox::clicked, dialog, [group]() {
+      const bool all_checked =
+          std::all_of(group.boxes.begin(), group.boxes.end(),
+                      [](const QCheckBox* box) { return box->isChecked(); });
+      for (QCheckBox* box : group.boxes) {
+        box->setChecked(!all_checked);
+      }
+      SyncVisibilityHeader(group);
+    });
     for (QCheckBox* box : group.boxes) {
       QObject::connect(box, &QCheckBox::toggled, dialog,
-                       [group, sync_provider]() { sync_provider(group); });
+                       [group]() { SyncVisibilityHeader(group); });
     }
-    provider_groups.push_back(std::move(group));
+    model_visibility_groups_.emplace_back(provider_box, group.boxes);
   }
-  form->addStretch(1);
-  scroll->setWidget(content);
-  root->addWidget(scroll);
-
-  auto* actions = new QHBoxLayout();
-  auto* show_all = new QPushButton(QStringLiteral("Show all"), dialog);
-  show_all->setObjectName(QStringLiteral("modelVisibilityAll"));
-  actions->addWidget(show_all);
-  auto* refresh = new QPushButton(QStringLiteral("Refresh models"), dialog);
-  refresh->setObjectName(QStringLiteral("modelVisibilityRefresh"));
-  actions->addWidget(refresh);
-  actions->addStretch(1);
-  auto* cancel = new QPushButton(QStringLiteral("Cancel"), dialog);
-  cancel->setObjectName(QStringLiteral("modelVisibilityCancel"));
-  actions->addWidget(cancel);
-  auto* save = new QPushButton(QStringLiteral("Save"), dialog);
-  save->setObjectName(QStringLiteral("modelVisibilitySave"));
-  save->setDefault(true);
-  actions->addWidget(save);
-  root->addLayout(actions);
-
-  QObject::connect(show_all, &QPushButton::clicked, dialog,
-                   [boxes, provider_groups, sync_provider]() {
-                     for (QCheckBox* box : boxes) {
-                       box->setChecked(true);
-                     }
-                     for (const ProviderGroup& group : provider_groups) {
-                       sync_provider(group);
-                     }
-                   });
-  QObject::connect(refresh, &QPushButton::clicked, dialog, [this, refresh]() {
-    if (!on_refresh_models) {
-      return;
+  if (providers_.empty()) {
+    auto* none = new QLabel(
+        QStringLiteral("The gateway has not returned a model catalog yet."),
+        model_visibility_content_);
+    none->setWordWrap(true);
+    model_visibility_form_->addWidget(none);
+  }
+  model_visibility_form_->addStretch(1);
+  if (model_visibility_status_ != nullptr) {
+    int models = 0;
+    for (const ModelProvider& provider : providers_) {
+      models += static_cast<int>(provider.models.size());
     }
-    model_refresh_pending_ = true;
-    model_refresh_completed_ = false;
-    refresh->setEnabled(false);
-    refresh->setText(QStringLiteral("Refreshing…"));
-    on_refresh_models();
-  });
-  QObject::connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-  QObject::connect(
-      save, &QPushButton::clicked, dialog, [this, dialog, boxes]() {
-        QSet<QString> hidden;
-        for (auto it = boxes.constBegin(); it != boxes.constEnd(); ++it) {
-          if (!it.value()->isChecked()) {
-            hidden.insert(it.key());
-          }
-        }
-        SetHiddenModels(hidden);
-        SetNativePref(QStringLiteral("native.model_visibility"),
-                      FormatHiddenModels(hidden));
-        dialog->accept();
-      });
-  return dialog;
+    model_visibility_status_->setText(
+        providers_.empty()
+            ? QStringLiteral("No models cached yet \u2014 press Refresh.")
+            : QStringLiteral("%1 providers \u00b7 %2 models")
+                  .arg(providers_.size())
+                  .arg(models));
+  }
 }
 
 QDialog* Composer::ShowModelVisibilityDialogForTest() {
@@ -462,6 +571,15 @@ QDialog* Composer::ShowModelVisibilityDialogForTest() {
 void Composer::ShowModelVisibilityDialog() {
   QDialog* dialog = BuildModelVisibilityDialog();
   dialog->exec();
+  // The dialog is one-shot: drop the member pointers before the deferred
+  // delete so a catalog landing on the next tick cannot populate a dying list.
+  model_visibility_dialog_ = nullptr;
+  model_visibility_content_ = nullptr;
+  model_visibility_form_ = nullptr;
+  model_visibility_status_ = nullptr;
+  model_visibility_refresh_ = nullptr;
+  model_visibility_boxes_.clear();
+  model_visibility_groups_.clear();
   dialog->deleteLater();
 }
 
@@ -858,6 +976,9 @@ void Composer::ShowModelMenu() {
           "QMenu { background: %1; color: %2; border: 1px solid %3; "
           "padding: 4px; }"
           "QMenu::item { padding: 5px 18px 5px 10px; border-radius: 5px; }"
+          // Without an explicit box the platform check mark is scaled to the
+          // whole item rect, which draws a 22px tick beside 11pt text.
+          "QMenu::indicator { width: 12px; height: 12px; }"
           "QMenu::item:selected { background: %4; }"
           "QMenu::item:disabled { color: %5; }")
           .arg(theme_.surface.name(), theme_.foreground.name(),
@@ -876,12 +997,16 @@ void Composer::ShowModelMenu() {
   for (const ModelProvider& provider : visible) {
     const bool is_current_provider =
         !provider_.isEmpty() && provider.slug == provider_;
-    QString title = provider.name.isEmpty() ? provider.slug : provider.name;
-    if (is_current_provider) {
-      title = QStringLiteral("\u2713 ") + title;
-    }
+    const QString title =
+        provider.name.isEmpty() ? provider.slug : provider.name;
     QMenu* submenu = menu.addMenu(title);
     submenu->setFont(theme_.UiFont(11, QFont::Normal));
+    if (is_current_provider) {
+      // A "\u2713 " prefix drew a tick as tall as the label, twice the size of
+      // the check the model rows use; the header line above already names the
+      // route, so hold the current provider with weight instead of a glyph.
+      submenu->menuAction()->setFont(theme_.UiFont(11, QFont::DemiBold));
+    }
     for (const QString& model : provider.models) {
       QAction* action = submenu->addAction(model);
       const bool is_current_model =
@@ -929,6 +1054,7 @@ void Composer::ShowReasoningMenu() {
           "QMenu { background: %1; color: %2; border: 1px solid %3; "
           "padding: 4px; }"
           "QMenu::item { padding: 5px 18px 5px 10px; border-radius: 5px; }"
+          "QMenu::indicator { width: 12px; height: 12px; }"
           "QMenu::item:selected { background: %4; }")
           .arg(theme_.surface.name(), theme_.foreground.name(),
                theme_.stroke.name(), theme_.selected.name()));

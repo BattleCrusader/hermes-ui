@@ -102,7 +102,11 @@ void InterruptRelay::OnConnected(const QString& subprotocol) {
           pending_->stop_processes ? "stop" : "interrupt",
           qUtf8Printable(profile_name_),
           qUtf8Printable(pending_->session_id));
+    const QString expired = pending_->session_id;
     pending_.reset();
+    // Nobody else will report this Stop. Let the chat settle locally instead
+    // of leaving the composer on its Stop button forever.
+    FinishWithSession(expired);
     return;
   }
   PendingStop request = *pending_;
@@ -258,10 +262,20 @@ void InterruptRelay::OnResumeDeadline() {
 }
 
 void InterruptRelay::Finish() {
+  const QString session_id =
+      active_.has_value() ? active_->session_id : QString();
   if (resume_deadline_ != nullptr) {
     resume_deadline_->stop();
   }
   active_.reset();
+  FinishWithSession(session_id);
+}
+
+void InterruptRelay::FinishWithSession(const QString& session_id) {
+  if (session_id.isEmpty()) {
+    return;
+  }
+  emit Stopped(session_id);
 }
 
 }  // namespace hermes::ui

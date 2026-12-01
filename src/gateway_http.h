@@ -6,7 +6,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 #include <QUrl>
+
+#include <functional>
+#include <vector>
 
 #include "src/gateway_endpoint.h"
 
@@ -28,6 +32,15 @@ class GatewayHttp {
   // GET/PUT cover the config and session read/write paths.
   bool GetJson(const QString& path, QJsonDocument* document, QString* error,
                bool authenticate = true, int timeout_ms = 0);
+
+  // Fires every GET at once on one ticket and reports each reply as it lands
+  // (`index` addresses `paths`). A page with three routes then renders after
+  // its fastest source instead of its slowest one. The callback runs on the
+  // caller's thread inside this call's event loop, so it must not block.
+  using GetJsonCallback = std::function<void(
+      int index, bool ok, const QJsonDocument& document, const QString& error)>;
+  void GetJsonBatch(const QStringList& paths, const GetJsonCallback& on_result,
+                    int timeout_ms = 0);
   bool PutJson(const QString& path, const QJsonObject& body,
                QJsonDocument* document, QString* error,
                bool authenticate = true);
@@ -81,6 +94,9 @@ class GatewayHttp {
                  const QString& ticket, const QByteArray& body,
                  const QByteArray& content_type = QByteArray(),
                  bool parse_json = true, int timeout_ms = 0);
+  // Turns a finished reply into a Result. Shared by the single-request and
+  // batch paths so both report status codes and errors identically.
+  static Result ReadReply(QNetworkReply* reply, bool parse_json = true);
 
   // Mints a native-http ticket. A gateway restart replaces the endpoint's
   // instance id while keeping its API origin, so retry once after discovering
@@ -91,7 +107,9 @@ class GatewayHttp {
   QString profile_name_;
   GatewayEndpoint endpoint_;
   QNetworkAccessManager* manager_ = nullptr;
-  QNetworkReply* active_reply_ = nullptr;
+  // Every reply still in flight. A batch has several, so abort has to walk the
+  // list instead of dropping one pointer.
+  std::vector<QNetworkReply*> active_replies_;
 };
 
 }  // namespace hermes::ui

@@ -34,22 +34,28 @@ class GatewaySocket : public QObject {
   void Close();
   bool IsConnected() const;
 
-  void ResumeSession(const QString& session_id);
+  // Returns the request id so the caller can tie the answer to the stored id
+  // it asked about: the gateway may answer with a different (compacted) runtime
+  // id.
+  int ResumeSession(const QString& session_id);
   int SendPrompt(const QString& session_id, const QString& text,
                  bool queued = false);
-  // Edits/regenerates carry an explicit truncation target. `row_id` is the
-  // durable user-turn row to drop before resubmitting.
-  int SendPromptAt(const QString& session_id, const QString& text,
-                   qint64 truncate_before_row_id, bool confirm_empty_truncate,
-                   bool confirm_deep_truncate);
+  // An edit/regenerate cuts the transcript with the canonical fenced
+  // `session.mutate operation="rewind"`; `prompt.submit` no longer carries a
+  // truncation target.
+  int RewindSession(const QString& session_id, qint64 target_message_id,
+                    int expected_revision, int expected_generation);
   int InterruptSession(const QString& session_id,
                        int execution_generation = -1);
   int CreateSession(const QString& request_id = QString(),
-                    const QString& cwd = QString());
+                    const QString& cwd = QString(),
+                    const QString& provider = QString(),
+                    const QString& model = QString());
   int ExecuteSlashCommand(const QString& session_id, const QString& command);
   int SteerSession(const QString& session_id, const QString& text,
                    int execution_generation);
-  int FetchCommandCatalog(const QString& session_id);
+  int FetchCommandCatalog(const QString& session_id,
+                          bool include_profile = true);
   // Canonical revision/generation-fenced session mutation.
   int SessionMutate(const QString& session_id, const QString& operation,
                     const QJsonObject& payload, int expected_revision,
