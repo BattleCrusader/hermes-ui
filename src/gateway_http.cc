@@ -2,7 +2,9 @@
 
 #include "src/gateway_http.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -10,6 +12,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSaveFile>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -36,17 +40,74 @@ QUrl ScopedUrl(const GatewayEndpoint& endpoint, const QString& profile_name,
 
 }  // namespace
 
+// A request the transport thread owes a result for.
+struct GatewayHttp::Job {
+  std::mutex mutex;
+  QSemaphore ready;
+  bool delivered = false;
+  bool cancelled = false;
+  bool done = false;
+  Result result;
+  QNetworkReply* reply = nullptr;
+  // Empty for the plain `Perform` case, which reports through `result`.
+  std::function<void(const Result&)> deliver;
+};
+
+// The manager's own thread. Everything the reply needs (socket notifiers,
+// timers, the reply's own event loop work) happens here, so the caller can
+// park without pumping events of its own.
+struct GatewayHttp::Transport {
+  std::unique_ptr<QThread> thread;
+  QObject* context = nullptr;
+  QNetworkAccessManager* manager = nullptr;
+};
+
 GatewayHttp::GatewayHttp(QString home, QString profile_name,
                          GatewayEndpoint endpoint)
     : home_(std::move(home)),
       profile_name_(std::move(profile_name)),
-      endpoint_(std::move(endpoint)) {
-  manager_ = new QNetworkAccessManager();
+      endpoint_(std::move(endpoint)) {}
+
+bool GatewayHttp::PumpEventsOnThisThread() {
+  const QCoreApplication* app = QCoreApplication::instance();
+  return app != nullptr && QThread::currentThread() == app->thread();
 }
 
 GatewayHttp::~GatewayHttp() {
   Abort();
+  if (transport_ != nullptr) {
+    Transport* transport = transport_.get();
+    QMetaObject::invokeMethod(
+        transport->context,
+        [transport]() {
+          delete transport->manager;
+          transport->manager = nullptr;
+        },
+        Qt::BlockingQueuedConnection);
+    transport->thread->quit();
+    transport->thread->wait();
+    delete transport->context;
+    transport->context = nullptr;
+  }
   delete manager_;
+  manager_ = nullptr;
+}
+
+void GatewayHttp::EnsureTransport() {
+  if (transport_ != nullptr) {
+    return;
+  }
+  auto transport = std::make_unique<Transport>();
+  transport->thread = std::make_unique<QThread>();
+  transport->thread->setObjectName(QStringLiteral("hermes-http"));
+  transport->context = new QObject();
+  transport->context->moveToThread(transport->thread.get());
+  transport->thread->start();
+  Transport* raw = transport.get();
+  QMetaObject::invokeMethod(
+      raw->context, [raw]() { raw->manager = new QNetworkAccessManager(); },
+      Qt::BlockingQueuedConnection);
+  transport_ = std::move(transport);
 }
 
 bool GatewayHttp::MintTicket(QString* ticket, QString* error) {
@@ -81,21 +142,168 @@ bool GatewayHttp::MintTicket(QString* ticket, QString* error) {
 void GatewayHttp::Abort() {
   // abort() can deliver finished() synchronously, and those handlers drop the
   // reply from active_replies_, so walk a copy rather than the vector they
-  // edit.
-  const std::vector<QNetworkReply*> replies = active_replies_;
+  // edit. A worker's requests live on the transport thread and are cancelled
+  // instead, because their waiter is parked and cannot run its own abort.
+  std::vector<QNetworkReply*> replies;
+  std::vector<std::shared_ptr<Job>> jobs;
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    replies = active_replies_;
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+      if (std::shared_ptr<Job> job = it->lock()) {
+        jobs.push_back(std::move(job));
+        ++it;
+      } else {
+        it = jobs_.erase(it);
+      }
+    }
+  }
   for (QNetworkReply* reply : replies) {
     if (reply != nullptr) {
       reply->abort();
     }
   }
+  for (const std::shared_ptr<Job>& job : jobs) {
+    CancelJob(job);
+  }
 }
 
-GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
-                                         const QUrl& url, const QString& ticket,
-                                         const QByteArray& body,
-                                         const QByteArray& content_type,
-                                         bool parse_json, int timeout_ms) {
+void GatewayHttp::ForgetJob(const std::shared_ptr<Job>& job) {
+  std::lock_guard<std::mutex> lock(jobs_mutex_);
+  std::erase_if(jobs_, [&job](const std::weak_ptr<Job>& entry) {
+    const std::shared_ptr<Job> locked = entry.lock();
+    return locked == nullptr || locked == job;
+  });
+}
+
+void GatewayHttp::FinishJob(const std::shared_ptr<Job>& job,
+                            const Result& result) {
+  std::function<void(const Result&)> deliver;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->delivered) {
+      return;
+    }
+    job->delivered = true;
+    job->reply = nullptr;
+    deliver = std::move(job->deliver);
+    job->deliver = nullptr;
+  }
+  if (deliver) {
+    deliver(result);
+  } else {
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->result = result;
+      job->done = true;
+    }
+    job->ready.release();
+  }
+  ForgetJob(job);
+}
+
+void GatewayHttp::CancelJob(const std::shared_ptr<Job>& job) {
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->delivered) {
+      return;
+    }
+    job->cancelled = true;
+  }
+  QObject* context = transport_ == nullptr ? nullptr : transport_->context;
+  if (context == nullptr) {
+    return;
+  }
+  QMetaObject::invokeMethod(
+      context,
+      [job]() {
+        QNetworkReply* reply = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(job->mutex);
+          reply = job->reply;
+        }
+        // A job whose start lambda has not run yet reports the cancellation
+        // itself; one already on the wire has to be aborted to answer.
+        if (reply != nullptr) {
+          reply->abort();
+        }
+      },
+      Qt::QueuedConnection);
+}
+
+std::shared_ptr<GatewayHttp::Job> GatewayHttp::StartOffThread(
+    const QByteArray& method, const QUrl& url, const QString& ticket,
+    const QByteArray& body, const QByteArray& content_type, bool parse_json,
+    std::function<void(const Result&)> deliver) {
+  EnsureTransport();
+  auto job = std::make_shared<Job>();
+  job->deliver = std::move(deliver);
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    jobs_.push_back(job);
+  }
+  QNetworkAccessManager* manager = transport_->manager;
+  QObject* context = transport_->context;
+  QMetaObject::invokeMethod(
+      context,
+      [this, job, manager, method, url, ticket, body, content_type,
+       parse_json]() {
+        bool cancelled = false;
+        {
+          std::lock_guard<std::mutex> lock(job->mutex);
+          cancelled = job->cancelled;
+        }
+        if (cancelled) {
+          Result result;
+          result.error = QStringLiteral("gateway request canceled");
+          FinishJob(job, result);
+          return;
+        }
+        QNetworkReply* reply = Send(
+            manager, method, BuildRequest(url, ticket, body, content_type),
+            body);
+        {
+          std::lock_guard<std::mutex> lock(job->mutex);
+          job->reply = reply;
+        }
+        QObject::connect(
+            reply, &QNetworkReply::finished, reply,
+            [this, job, reply, parse_json]() {
+              FinishJob(job, ReadReply(reply, parse_json));
+            });
+      },
+      Qt::QueuedConnection);
+  return job;
+}
+
+GatewayHttp::Result GatewayHttp::AwaitJob(const std::shared_ptr<Job>& job,
+                                          int timeout_ms) {
+  job->ready.tryAcquire(1, timeout_ms);
   Result result;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->done) {
+      return job->result;
+    }
+  }
+  // Nothing answered in time. Cancel so a late reply is dropped instead of
+  // landing in a job this frame no longer owns.
+  CancelJob(job);
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->done) {
+      return job->result;
+    }
+  }
+  ForgetJob(job);
+  result.error = QStringLiteral("gateway request timed out");
+  return result;
+}
+
+QNetworkRequest GatewayHttp::BuildRequest(const QUrl& url,
+                                          const QString& ticket,
+                                          const QByteArray& body,
+                                          const QByteArray& content_type) {
   QNetworkRequest request(url);
   request.setRawHeader("Accept", "application/json");
   if (!ticket.isEmpty()) {
@@ -106,25 +314,57 @@ GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
   } else if (!body.isEmpty()) {
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
   }
+  return request;
+}
 
-  QNetworkReply* reply = nullptr;
+QNetworkReply* GatewayHttp::Send(QNetworkAccessManager* manager,
+                                 const QByteArray& method,
+                                 const QNetworkRequest& request,
+                                 const QByteArray& body) {
   if (method == "GET") {
-    reply = manager_->get(request);
-  } else if (method == "PUT") {
-    reply = manager_->put(request, body);
-  } else if (method == "POST") {
-    reply = manager_->post(request, body);
-  } else {
-    reply = manager_->sendCustomRequest(request, method, body);
+    return manager->get(request);
   }
-  active_replies_.push_back(reply);
+  if (method == "PUT") {
+    return manager->put(request, body);
+  }
+  if (method == "POST") {
+    return manager->post(request, body);
+  }
+  return manager->sendCustomRequest(request, method, body);
+}
+
+GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
+                                         const QUrl& url, const QString& ticket,
+                                         const QByteArray& body,
+                                         const QByteArray& content_type,
+                                         bool parse_json, int timeout_ms) {
+  const int timeout = timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs;
+  if (!PumpEventsOnThisThread()) {
+    return AwaitJob(StartOffThread(method, url, ticket, body, content_type,
+                                   parse_json, nullptr),
+                    timeout);
+  }
+
+  Result result;
+  if (manager_ == nullptr) {
+    manager_ = new QNetworkAccessManager();
+  }
+  QNetworkReply* reply = Send(
+      manager_, method, BuildRequest(url, ticket, body, content_type), body);
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    active_replies_.push_back(reply);
+  }
   QEventLoop loop;
-  QTimer timeout;
-  QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+  QTimer timeout_timer;
+  QObject::connect(&timeout_timer, &QTimer::timeout, &loop, &QEventLoop::quit);
   QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-  timeout.start(timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs);
+  timeout_timer.start(timeout);
   loop.exec();
-  std::erase(active_replies_, reply);
+  {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    std::erase(active_replies_, reply);
+  }
 
   if (!reply->isFinished()) {
     reply->abort();
@@ -141,6 +381,13 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
                                int timeout_ms) {
   if (paths.isEmpty() || !on_result) {
     return;
+  }
+  if (!PumpEventsOnThisThread()) {
+    GetJsonBatchOffThread(paths, on_result, timeout_ms);
+    return;
+  }
+  if (manager_ == nullptr) {
+    manager_ = new QNetworkAccessManager();
   }
   struct Batch {
     QEventLoop loop;
@@ -174,11 +421,17 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
     request.setRawHeader("X-Hermes-Gateway-Ticket", ticket.toUtf8());
     QNetworkReply* reply = manager_->get(request);
     batch->replies.push_back(reply);
-    active_replies_.push_back(reply);
+    {
+      std::lock_guard<std::mutex> lock(jobs_mutex_);
+      active_replies_.push_back(reply);
+    }
     QObject::connect(
         reply, &QNetworkReply::finished, &batch->loop,
         [this, batch, answered, reply, index, retried, on_result, start]() {
-          std::erase(active_replies_, reply);
+          {
+            std::lock_guard<std::mutex> lock(jobs_mutex_);
+            std::erase(active_replies_, reply);
+          }
           if (batch->stopped) {
             return;
           }
@@ -214,12 +467,19 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
   for (QNetworkReply* reply : batch->replies) {
     // A reply leaves active_replies_ as soon as it finishes, and finishing also
     // schedules its deletion; touching it now would reach freed memory.
-    if (std::find(active_replies_.begin(), active_replies_.end(), reply) ==
-        active_replies_.end()) {
+    bool in_flight = false;
+    {
+      std::lock_guard<std::mutex> lock(jobs_mutex_);
+      in_flight = std::find(active_replies_.begin(), active_replies_.end(),
+                            reply) != active_replies_.end();
+      if (in_flight) {
+        std::erase(active_replies_, reply);
+      }
+    }
+    if (!in_flight) {
       continue;
     }
     QObject::disconnect(reply, nullptr, &batch->loop, nullptr);
-    std::erase(active_replies_, reply);
     if (!reply->isFinished()) {
       reply->abort();
     }
@@ -239,12 +499,129 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
   *start = nullptr;
 }
 
+void GatewayHttp::GetJsonBatchOffThread(const QStringList& paths,
+                                        const GetJsonCallback& on_result,
+                                        int timeout_ms) {
+  // Same contract as the UI-thread batch, but the transport thread only drops
+  // answers into a queue: this thread reports them, so `on_result` never runs
+  // on the network thread and the page keeps its own state single-threaded.
+  struct Batch {
+    std::mutex mutex;
+    QSemaphore ready;
+    std::deque<std::pair<int, Result>> landed;
+    std::vector<bool> delivered;
+  };
+  auto batch = std::make_shared<Batch>();
+  batch->delivered.assign(static_cast<std::size_t>(paths.size()), false);
+  auto push = [batch](int index, const Result& result) {
+    {
+      std::lock_guard<std::mutex> lock(batch->mutex);
+      const auto slot = static_cast<std::size_t>(index);
+      if (batch->delivered[slot]) {
+        return;
+      }
+      batch->delivered[slot] = true;
+      batch->landed.emplace_back(index, result);
+    }
+    batch->ready.release();
+  };
+  auto retried = std::make_shared<std::vector<bool>>(paths.size(), false);
+  auto jobs = std::make_shared<std::vector<std::shared_ptr<Job>>>();
+  auto start = std::make_shared<std::function<void(int)>>();
+  *start = [this, paths, jobs, push](int index) {
+    QString ticket;
+    QString ticket_error;
+    if (!MintTicket(&ticket, &ticket_error)) {
+      Result result;
+      result.error = ticket_error;
+      push(index, result);
+      return;
+    }
+    jobs->push_back(StartOffThread(
+        "GET", ScopedUrl(endpoint_, profile_name_, paths.at(index)), ticket,
+        QByteArray(), QByteArray(), true,
+        [push, index](const Result& result) { push(index, result); }));
+  };
+  for (int i = 0; i < static_cast<int>(paths.size()); ++i) {
+    (*start)(i);
+  }
+
+  QElapsedTimer clock;
+  clock.start();
+  const int deadline = timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs;
+  int remaining = static_cast<int>(paths.size());
+  while (remaining > 0) {
+    const qint64 left = deadline - clock.elapsed();
+    if (left <= 0 ||
+        !batch->ready.tryAcquire(1, static_cast<int>(left))) {
+      break;
+    }
+    int index = -1;
+    Result result;
+    {
+      std::lock_guard<std::mutex> lock(batch->mutex);
+      if (batch->landed.empty()) {
+        continue;
+      }
+      index = batch->landed.front().first;
+      result = batch->landed.front().second;
+      batch->landed.pop_front();
+    }
+    // Tickets are single use: a 401 means this one was spent or the gateway
+    // instance moved, so retry the path once with a fresh one.
+    const auto slot = static_cast<std::size_t>(index);
+    if (result.status == 401 && !(*retried)[slot]) {
+      (*retried)[slot] = true;
+      {
+        std::lock_guard<std::mutex> lock(batch->mutex);
+        batch->delivered[slot] = false;
+      }
+      (*start)(index);
+      continue;
+    }
+    --remaining;
+    on_result(index, result.ok, result.document, result.error);
+  }
+
+  // Anything still on the wire answers after this frame is gone.
+  for (const std::shared_ptr<Job>& job : *jobs) {
+    CancelJob(job);
+  }
+  // Report what landed past the deadline, then the paths that never answered:
+  // a page counts answers to know it is done.
+  for (;;) {
+    int index = -1;
+    Result result;
+    {
+      std::lock_guard<std::mutex> lock(batch->mutex);
+      if (batch->landed.empty()) {
+        break;
+      }
+      index = batch->landed.front().first;
+      result = batch->landed.front().second;
+      batch->landed.pop_front();
+    }
+    on_result(index, result.ok, result.document, result.error);
+  }
+  for (int i = 0; i < static_cast<int>(paths.size()); ++i) {
+    bool delivered = false;
+    {
+      std::lock_guard<std::mutex> lock(batch->mutex);
+      delivered = batch->delivered[static_cast<std::size_t>(i)];
+    }
+    if (delivered) {
+      continue;
+    }
+    on_result(i, false, QJsonDocument(),
+              QStringLiteral("gateway request timed out"));
+  }
+}
+
 GatewayHttp::Result GatewayHttp::ReadReply(QNetworkReply* reply,
                                             bool parse_json) {
   Result result;
-  // Shutdown aborts the in-flight request from the worker's nested event loop.
-  // Reading an aborted reply logs "device not open"; the cancellation is
-  // already the result we want.
+  // A cancelled request is answered by aborting its reply. Reading an aborted
+  // reply logs "device not open"; the cancellation is the result we want.
   if (reply->error() == QNetworkReply::OperationCanceledError) {
     reply->deleteLater();
     result.error = QStringLiteral("gateway request canceled");

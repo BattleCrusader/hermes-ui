@@ -477,6 +477,9 @@ void Supervisor::Stop() {
     delete entry.relay_thread;
     entry.relay_thread = nullptr;
     if (entry.thread != nullptr && entry.thread->isRunning()) {
+      // A worker parked on a fetch is not servicing its queue, so the blocking
+      // shutdown below would first wait out the request.
+      entry.worker->AbortRequests();
       QMetaObject::invokeMethod(entry.worker, "Shutdown",
                                 Qt::BlockingQueuedConnection);
       entry.thread->quit();
@@ -1988,6 +1991,7 @@ void Supervisor::ReloadProfiles() {
   for (Entry& entry : entries_) {
     StopRelay(&entry);
     if (entry.thread != nullptr && entry.thread->isRunning()) {
+      entry.worker->AbortRequests();
       QMetaObject::invokeMethod(entry.worker, "Shutdown",
                                 Qt::BlockingQueuedConnection);
       entry.thread->quit();

@@ -279,8 +279,16 @@ ProfileWorker::~ProfileWorker() {
   }
   delete socket_;
   socket_ = nullptr;
+  abort_target_.store(nullptr);
   delete http_;
   http_ = nullptr;
+}
+
+void ProfileWorker::AbortRequests() {
+  GatewayHttp* http = abort_target_.load();
+  if (http != nullptr) {
+    http->Abort();
+  }
 }
 
 void ProfileWorker::Start() {
@@ -290,6 +298,7 @@ void ProfileWorker::Start() {
   // Tickets are minted by the owner's control socket at the root home; the
   // profile home only names the authority in the ticket request.
   http_ = new GatewayHttp(HermesHome(), name_, endpoint_);
+  abort_target_.store(http_);
 
   refresh_timer_ = new QTimer(this);
   refresh_timer_->setInterval(10000);

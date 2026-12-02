@@ -5,22 +5,37 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSemaphore>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
 
+#include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 #include "src/gateway_endpoint.h"
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QNetworkRequest;
+class QThread;
 
 namespace hermes::ui {
 
-// Synchronous-looking JSON client for a profile worker. The manager and the
-// nested event loop live on the worker thread, never the UI thread.
+// Synchronous-looking JSON client for a profile worker.
+//
+// The UI thread waits in a nested event loop, which keeps the window painting
+// during a slow request. Every other thread must not: a nested loop there
+// delivers that thread's queued slot calls, each of which blocks in a loop of
+// its own, and a page that fires several requests piles those frames up until
+// the thread's stack runs out (the profile worker died that way the moment a
+// settings page polled). Off the UI thread this client therefore runs the
+// manager on its own transport thread and parks on a semaphore, so a waiting
+// caller never re-enters itself.
 class GatewayHttp {
  public:
   GatewayHttp(QString home, QString profile_name, GatewayEndpoint endpoint);
@@ -77,8 +92,8 @@ class GatewayHttp {
                    QString* error, bool authenticate = true,
                    int timeout_ms = 0);
 
-  // Aborts the in-flight request. Called from the worker's Shutdown while the
-  // request's nested event loop may still be running.
+  // Aborts every in-flight request. Safe from another thread: a caller parked
+  // on a request cannot service its own abort.
   void Abort();
 
  private:
@@ -89,6 +104,36 @@ class GatewayHttp {
     QJsonDocument document;
     QByteArray data;
   };
+
+  // One request handled by the transport thread. `deliver` runs on the
+  // transport thread exactly once, unless the caller abandons the job first.
+  struct Job;
+  struct Transport;
+
+  // Off-thread path: post the request to the transport thread and wait.
+  std::shared_ptr<Job> StartOffThread(
+      const QByteArray& method, const QUrl& url, const QString& ticket,
+      const QByteArray& body, const QByteArray& content_type, bool parse_json,
+      std::function<void(const Result&)> deliver);
+  Result AwaitJob(const std::shared_ptr<Job>& job, int timeout_ms);
+  void FinishJob(const std::shared_ptr<Job>& job, const Result& result);
+  void CancelJob(const std::shared_ptr<Job>& job);
+  void ForgetJob(const std::shared_ptr<Job>& job);
+  void EnsureTransport();
+  void GetJsonBatchOffThread(const QStringList& paths,
+                             const GetJsonCallback& on_result,
+                             int timeout_ms);
+
+  // Only the thread that owns the Qt event loop may wait in a nested loop. On
+  // any other thread a nested loop is a stall that re-enters the caller.
+  static bool PumpEventsOnThisThread();
+  static QNetworkRequest BuildRequest(const QUrl& url, const QString& ticket,
+                                      const QByteArray& body,
+                                      const QByteArray& content_type);
+  static QNetworkReply* Send(QNetworkAccessManager* manager,
+                             const QByteArray& method,
+                             const QNetworkRequest& request,
+                             const QByteArray& body);
 
   Result Perform(const QByteArray& method, const QUrl& url,
                  const QString& ticket, const QByteArray& body,
@@ -106,10 +151,18 @@ class GatewayHttp {
   QString home_;
   QString profile_name_;
   GatewayEndpoint endpoint_;
+  // Created on first use by the thread that owns the Qt event loop, which is
+  // the only thread allowed to wait for a reply in a nested loop.
   QNetworkAccessManager* manager_ = nullptr;
   // Every reply still in flight. A batch has several, so abort has to walk the
   // list instead of dropping one pointer.
   std::vector<QNetworkReply*> active_replies_;
+  // Off-thread transport, created on the first request that needs it.
+  std::unique_ptr<Transport> transport_;
+  // Jobs the transport thread still owes a result for. Guards `jobs_mutex_`
+  // and `active_replies_`, both of which Abort may touch from any thread.
+  std::mutex jobs_mutex_;
+  std::vector<std::weak_ptr<Job>> jobs_;
 };
 
 }  // namespace hermes::ui

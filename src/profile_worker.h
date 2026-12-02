@@ -48,6 +48,9 @@ class ProfileWorker : public QObject {
   // Current claim identity. Read from the UI thread when Stop is pressed so a
   // blocked worker cannot hand the relay a generation from a later turn.
   int ExecutionGeneration() const;
+  // Cancels the request the worker is parked on so Shutdown can run. Safe from
+  // another thread: a worker waiting on a fetch is not servicing its queue.
+  void AbortRequests();
   void SetForeground(bool foreground);
 
   // `session.steer` is asynchronous. The callback reports whether the gateway
@@ -308,6 +311,8 @@ class ProfileWorker : public QObject {
   bool enable_streaming_ = true;
 
   GatewayHttp* http_ = nullptr;
+  // Read by AbortRequests from the supervisor thread.
+  std::atomic<GatewayHttp*> abort_target_{nullptr};
   GatewaySocket* socket_ = nullptr;
   QTimer* refresh_timer_ = nullptr;
   QTimer* message_refresh_timer_ = nullptr;

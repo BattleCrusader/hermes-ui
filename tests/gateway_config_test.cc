@@ -2,7 +2,12 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSemaphore>
+#include <QThread>
 #include <QtTest>
+
+#include <atomic>
+#include <memory>
 
 #include "src/gateway_endpoint.h"
 #include "src/gateway_http.h"
@@ -40,6 +45,7 @@ class GatewayConfigTest : public QObject {
   void uiPreferencesPatchRoundTrips();
   void staleRuntimeErrorRequiresRediscovery();
   void staleInstanceRediscoveryRetriesRequest();
+  void offLoopRequestDoesNotReenterQueuedSlots();
 };
 
 void GatewayConfigTest::staleRuntimeErrorRequiresRediscovery() {
@@ -235,6 +241,63 @@ void GatewayConfigTest::settingsPagePayloadShapesMatchRenderers() {
 
   const QJsonObject stats = get(QStringLiteral("/api/sessions/stats")).object();
   QVERIFY(stats.contains(QStringLiteral("total")));
+}
+
+void GatewayConfigTest::offLoopRequestDoesNotReenterQueuedSlots() {
+  hermes::ui::GatewayEndpoint endpoint;
+  QString error;
+  if (!hermes::ui::DiscoverEndpoint(&endpoint, &error)) {
+    QSKIP("gateway not running");
+  }
+
+  // A worker thread that blocks on a request must stay blocked. Waiting in a
+  // nested event loop there delivers the thread's own queued calls, and each of
+  // those blocks in a loop of its own: a settings page polling two endpoints
+  // used to walk the ProfileWorker's stack straight off the end.
+  auto* thread = new QThread();
+  auto* context = new QObject();
+  context->moveToThread(thread);
+  thread->start();
+
+  auto http = std::make_shared<hermes::ui::GatewayHttp>(
+      hermes::ui::HermesHome(), QStringLiteral("default"), endpoint);
+  auto depth = std::make_shared<std::atomic<int>>(0);
+  auto max_depth = std::make_shared<std::atomic<int>>(0);
+  auto finished = std::make_shared<QSemaphore>();
+  auto answered = std::make_shared<std::atomic<int>>(0);
+
+  constexpr int kCalls = 3;
+  for (int i = 0; i < kCalls; ++i) {
+    QMetaObject::invokeMethod(
+        context,
+        [http, depth, max_depth, finished, answered]() {
+          const int now = depth->fetch_add(1) + 1;
+          if (now > max_depth->load()) {
+            max_depth->store(now);
+          }
+          QJsonDocument document;
+          QString request_error;
+          if (http->GetJson(QStringLiteral("/api/status"), &document,
+                            &request_error)) {
+            answered->fetch_add(1);
+          }
+          depth->fetch_sub(1);
+          finished->release();
+        },
+        Qt::QueuedConnection);
+  }
+  for (int i = 0; i < kCalls; ++i) {
+    QVERIFY2(finished->tryAcquire(1, 20000), "request never came back");
+  }
+
+  QCOMPARE(max_depth->load(), 1);
+  QCOMPARE(answered->load(), kCalls);
+
+  QMetaObject::invokeMethod(context, []() {}, Qt::BlockingQueuedConnection);
+  thread->quit();
+  thread->wait();
+  delete context;
+  delete thread;
 }
 
 QTEST_MAIN(GatewayConfigTest)
