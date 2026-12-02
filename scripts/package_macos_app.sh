@@ -30,7 +30,6 @@ dist_dir="${HERMES_UI_DIST_DIR:-${repo_root}/dist}"
 source_app="${build_dir}/hermes_ui.app"
 app_name="Hermes UI"
 dest_app="${dist_dir}/${app_name}.app"
-plist_source="${repo_root}/resources/Info.plist"
 icon_source="${repo_root}/resources/Hermes.icns"
 
 do_build=0
@@ -83,8 +82,24 @@ if [ -f "$icon_source" ]; then
 else
   echo "warning: $icon_source is missing; the app gets the generic icon" >&2
 fi
-cp "$plist_source" "${dest_app}/Contents/Info.plist"
+# The build tree's plist is the authoritative one: CMake fills in the version and
+# build number from the project and the commit. Copying the source template here
+# would put "@HERMES_UI_VERSION@" on the user's disk.
+built_plist="${source_app}/Contents/Info.plist"
+if [ ! -f "$built_plist" ]; then
+  echo "error: $built_plist is missing; run with --build or build first" >&2
+  exit 1
+fi
+cp "$built_plist" "${dest_app}/Contents/Info.plist"
+if grep -q '@HERMES_UI_' "${dest_app}/Contents/Info.plist"; then
+  echo "error: ${dest_app} carries unconfigured version placeholders" >&2
+  exit 1
+fi
 plutil -lint "${dest_app}/Contents/Info.plist" >/dev/null
+app_version="$(plutil -extract CFBundleShortVersionString raw -o - \
+  "${dest_app}/Contents/Info.plist")"
+app_build="$(plutil -extract CFBundleVersion raw -o - \
+  "${dest_app}/Contents/Info.plist")"
 
 if [ "$do_deploy" = "1" ]; then
   deployqt=""
@@ -149,9 +164,9 @@ if [ "$do_install" = "1" ]; then
   ditto "$dest_app" "$installed"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
     -f "$installed" >/dev/null 2>&1 || true
-  echo "done: $installed"
+  echo "done: $installed (version ${app_version}, build ${app_build})"
   echo "open it with: open \"$installed\""
 else
-  echo "done: $dest_app"
+  echo "done: $dest_app (version ${app_version}, build ${app_build})"
   echo "open it with: open \"$dest_app\""
 fi

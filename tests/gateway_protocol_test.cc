@@ -1,12 +1,12 @@
 // Copyright 2026 The Hermes Qt Spike Authors.
 
 #include "src/gateway_protocol.h"
-
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QtTest>
 #include <vector>
 
+#include "src/client_identity.h"
 #include "src/gateway_events.h"
 #include "src/gateway_replay.h"
 #include "src/pending_prompt_tracker.h"
@@ -228,6 +228,14 @@ void GatewayProtocolTest::sessionCreateCarriesRequestIdAndCwd() {
   QCOMPARE(params.value(QStringLiteral("source")).toString(),
            QStringLiteral("gui"));
   QVERIFY(!params.contains(QStringLiteral("idempotency_key")));
+  // Attribution travels with the creation request, so the gateway can say
+  // which client and which build made this chat.
+  const QJsonObject client = params.value(QStringLiteral("client")).toObject();
+  QCOMPARE(client.value(QStringLiteral("name")).toString(),
+           QStringLiteral("hermes-ui"));
+  QCOMPARE(client.value(QStringLiteral("version")).toString(),
+           hermes::ui::ClientVersionFull());
+  QVERIFY(!client.value(QStringLiteral("version")).toString().isEmpty());
   QCOMPARE(params.value(QStringLiteral("profile")).toString(),
            QStringLiteral("work"));
   const QJsonObject anonymous =

@@ -1,6 +1,67 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(hermes_ui LANGUAGES CXX)
+project(hermes_ui VERSION 0.1.0 LANGUAGES CXX)
+
+# Client identity. The bundle, the binary and the name a session is attributed to
+# all read this one version, so "which client made this chat?" has an answer. It
+# goes in a generated header rather than on the command line, so a new commit
+# rebuilds one file instead of every target.
+find_package(Git QUIET)
+set(HERMES_UI_GIT_SHA "")
+set(HERMES_UI_BUILD_NUMBER "1")
+set(HERMES_UI_VERSION_SUFFIX "")
+if(Git_FOUND)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --short=7 HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE HERMES_UI_GIT_RESULT
+    OUTPUT_VARIABLE HERMES_UI_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT HERMES_UI_GIT_RESULT EQUAL 0)
+    set(HERMES_UI_GIT_SHA "")
+  endif()
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-list --count HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE HERMES_UI_COUNT_RESULT
+    OUTPUT_VARIABLE HERMES_UI_BUILD_NUMBER
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT HERMES_UI_COUNT_RESULT EQUAL 0)
+    set(HERMES_UI_BUILD_NUMBER "1")
+  endif()
+  # A build of uncommitted work must not claim a tag's version.
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" diff-index --quiet HEAD --
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE HERMES_UI_DIRTY_RESULT
+    ERROR_QUIET)
+  if(HERMES_UI_DIRTY_RESULT EQUAL 1)
+    set(HERMES_UI_VERSION_SUFFIX ".dirty")
+  endif()
+endif()
+if(NOT HERMES_UI_BUILD_NUMBER MATCHES "^[0-9]+$")
+  set(HERMES_UI_BUILD_NUMBER "1")
+endif()
+set(HERMES_UI_VERSION "${PROJECT_VERSION}")
+if(HERMES_UI_GIT_SHA)
+  set(HERMES_UI_VERSION_FULL
+    "${PROJECT_VERSION}+g${HERMES_UI_GIT_SHA}${HERMES_UI_VERSION_SUFFIX}")
+else()
+  set(HERMES_UI_VERSION_FULL "${PROJECT_VERSION}${HERMES_UI_VERSION_SUFFIX}")
+endif()
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/client_version.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/hermes_client_version.h"
+  @ONLY)
+message(STATUS
+  "Hermes UI ${HERMES_UI_VERSION_FULL} (bundle build ${HERMES_UI_BUILD_NUMBER})")
+
+# Only the targets that compile src/client_identity.cc need the generated header.
+add_library(hermes_client_identity INTERFACE)
+target_include_directories(hermes_client_identity INTERFACE
+  "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,6 +112,7 @@ endif()
 
 add_executable(hermes_ui MACOSX_BUNDLE
   src/main.cc
+  src/client_identity.cc
   src/theme.cc
   src/theme_presets.cc
   src/paint_utils.cc
@@ -119,11 +181,11 @@ if(APPLE)
   set_target_properties(hermes_ui PROPERTIES
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_BUNDLE_NAME "Hermes UI"
-    MACOSX_BUNDLE_BUNDLE_VERSION "1"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${HERMES_UI_BUILD_NUMBER}"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.nousresearch.hermes.ui"
     MACOSX_BUNDLE_INFO_PLIST
-      "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
+      "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist.in"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${HERMES_UI_VERSION}"
   )
   # Declaring the icon as a bundle resource (instead of a POST_BUILD copy) is
   # what makes CMake refresh it whenever the art changes; Info.plist names it.
@@ -138,6 +200,7 @@ target_include_directories(hermes_ui PRIVATE
 )
 
 target_link_libraries(hermes_ui PRIVATE
+  hermes_client_identity
   Qt6::Core
   Qt6::Gui
   Qt6::Widgets
@@ -280,6 +343,7 @@ add_test(NAME native_ui COMMAND hermes_ui_tests)
 
 add_executable(hermes_settings_tests
   tests/settings_view_test.cc
+  src/client_identity.cc
   src/settings_view.cc
   src/fallback_models.cc
   src/settings_pages.cc
@@ -305,6 +369,7 @@ target_include_directories(hermes_settings_tests PRIVATE
 )
 
 target_link_libraries(hermes_settings_tests PRIVATE
+  hermes_client_identity
   Qt6::Core
   Qt6::Gui
   Qt6::Widgets
@@ -410,6 +475,8 @@ if(APPLE)
     COMMAND ${CMAKE_COMMAND}
       "-DAPP_BUNDLE=$<TARGET_BUNDLE_DIR:hermes_ui>"
       "-DLAUNCHER=${CMAKE_BINARY_DIR}/hermes_ui"
+      "-DEXPECTED_VERSION=${HERMES_UI_VERSION}"
+      "-DEXPECTED_BUILD=${HERMES_UI_BUILD_NUMBER}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_macos_bundle.cmake")
 endif()
 
@@ -477,12 +544,14 @@ add_test(NAME native_click_audit COMMAND hermes_click_tests)
 
 add_executable(hermes_gateway_tests
   tests/gateway_config_test.cc
+  src/client_identity.cc
   src/gateway_http.cc
   src/gateway_endpoint.cc
 )
 
 add_executable(hermes_protocol_tests
   tests/gateway_protocol_test.cc
+  src/client_identity.cc
   src/gateway_replay.cc
   src/gateway_events.cc
   src/gateway_protocol.cc
@@ -495,6 +564,7 @@ target_include_directories(hermes_protocol_tests PRIVATE
 )
 
 target_link_libraries(hermes_protocol_tests PRIVATE
+  hermes_client_identity
   Qt6::Core
   Qt6::Gui
   Qt6::Test
@@ -514,6 +584,7 @@ target_include_directories(hermes_gateway_tests PRIVATE
 )
 
 target_link_libraries(hermes_gateway_tests PRIVATE
+  hermes_client_identity
   Qt6::Core
   Qt6::Network
   Qt6::Test

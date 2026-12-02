@@ -50,6 +50,29 @@ if(NOT EXISTS "${APP_BUNDLE}/Contents/Resources/${icon_file}.icns")
     "bundle icon is missing: ${APP_BUNDLE}/Contents/Resources/${icon_file}.icns")
 endif()
 
+# The bundle version is the one the binary reports and the one a session is
+# attributed to; a stale plist means Finder and the About page disagree.
+foreach(pair "CFBundleShortVersionString;EXPECTED_VERSION"
+             "CFBundleVersion;EXPECTED_BUILD")
+  list(GET pair 0 key)
+  list(GET pair 1 expected_var)
+  if(NOT DEFINED ${expected_var})
+    continue()
+  endif()
+  execute_process(
+    COMMAND /usr/bin/plutil -extract ${key} raw -o - "${plist}"
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE value
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "could not read ${key} from ${plist}")
+  endif()
+  if(NOT value STREQUAL "${${expected_var}}")
+    message(FATAL_ERROR
+      "${key} is ${value}, expected ${${expected_var}}")
+  endif()
+endforeach()
+
 if(NOT EXISTS "${LAUNCHER}")
   message(FATAL_ERROR "launcher is missing: ${LAUNCHER}")
 endif()

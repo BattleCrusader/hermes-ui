@@ -2,6 +2,8 @@
 
 #include "src/settings_pages.h"
 
+#include "src/client_identity.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -2450,6 +2452,10 @@ QWidget* AboutPage(const PageContext& context, QWidget* parent) {
 
   AddRow(page, layout, QStringLiteral("Native client"),
          QStringLiteral("hermes-ui (Qt 6)"));
+  // Which build this is. The same string goes to the gateway as the session's
+  // `client`, so a chat can be traced back to the binary that made it.
+  AddRow(page, layout, QStringLiteral("Client version"),
+         ClientVersionLabel());
   AddRow(
       page, layout, QStringLiteral("Gateway"),
       context.snapshot == nullptr || context.snapshot->gateway_version.isEmpty()

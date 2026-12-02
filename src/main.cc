@@ -18,6 +18,7 @@
 #include <QWidget>
 #include <cstdio>
 
+#include "src/client_identity.h"
 #include "src/gateway_endpoint.h"
 #include "src/gateway_http.h"
 #include "src/gateway_socket.h"
@@ -125,6 +126,7 @@ int main(int argc, char* argv[]) {
   QApplication app(argc, argv);
   QApplication::setApplicationName(QStringLiteral("HermesUI"));
   QApplication::setApplicationDisplayName(QStringLiteral("Hermes UI"));
+  QApplication::setApplicationVersion(hermes::ui::ClientVersion());
 
   LoadBundledFonts();
   QFont app_font = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
@@ -135,6 +137,12 @@ int main(int argc, char* argv[]) {
   parser.setApplicationDescription(
       QStringLiteral("Native Qt spike for the Hermes desktop shell."));
   parser.addHelpOption();
+  // The version a bug report should quote: the same string the bundle and the
+  // gateway's `session.info` carry. Handled below, not by Qt's own option,
+  // because the label names the build as well as the release.
+  parser.addOption(QCommandLineOption(
+      QStringLiteral("version"),
+      QStringLiteral("Print the client version and exit.")));
   const QCommandLineOption screenshot_option(
       QStringLiteral("screenshot"),
       QStringLiteral("Grab the window to a PNG and exit."),
@@ -293,6 +301,11 @@ int main(int argc, char* argv[]) {
   parser.addOption(demo_complete_option);
   parser.addOption(demo_click_option);
   parser.process(app);
+  if (parser.isSet(QStringLiteral("version"))) {
+    QTextStream(stdout) << hermes::ui::ClientVersionLabel() << ", Qt "
+                        << qVersion() << "\n";
+    return 0;
+  }
 
   if (parser.isSet(probe_option)) {
     return RunGatewayProbe();

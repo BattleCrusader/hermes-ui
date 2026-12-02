@@ -201,6 +201,13 @@ are available as `cmake --build build --target hermes_app` (or
 `hermes_app_install`). The app is named "Hermes UI" so it never collides with
 the Electron Hermes desktop client.
 
+Versions come from one place: `project(hermes_ui VERSION ...)` in
+`CMakeLists.txt`, extended at configure time with the commit it was built from.
+`hermes_ui --version` prints it, the About page shows it, `CFBundleVersion`
+carries the commit count, and `session.create` sends it as the session's
+`client` so a chat can be traced back to the build that made it. A tree with
+uncommitted changes reports `.dirty` — never ship one.
+
 Release is the shipping build. It gets `-O3`, thin LTO, `-funroll-loops` and
 host CPU tuning (`-mcpu=native` on Apple Silicon, `-march=native` on x86) when
 `HERMES_MAX_OPTIMIZATION` is on (the default). Pass

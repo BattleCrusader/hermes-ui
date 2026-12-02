@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/client_identity.h"
+
 namespace hermes::ui {
 namespace {
 
@@ -31,6 +33,9 @@ QJsonObject BuildSessionCreateParams(const QString& profile,
                                      const QString& provider,
                                      const QString& model) {
   QJsonObject params{{QStringLiteral("source"), QStringLiteral("gui")}};
+  // Attribution: the gateway records which client created the chat and echoes
+  // it on `session.info`, so a session can be traced back to this build.
+  params.insert(QStringLiteral("client"), ClientIdentity());
   if (!request_id.isEmpty()) {
     params.insert(QStringLiteral("request_id"), request_id);
   }

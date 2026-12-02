@@ -2,6 +2,8 @@
 
 #include "src/settings_view.h"
 
+#include "src/client_identity.h"
+
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -435,12 +437,18 @@ void SettingsViewTest::rendersAboutAndSessionPages() {
 
   nav->setCurrentRow(row_for(QStringLiteral("about")));
   bool saw_gateway = false;
+  bool saw_client_version = false;
   for (QLabel* label : view.findChildren<QLabel*>()) {
     if (label->text().contains(QStringLiteral("0.23.0"))) {
       saw_gateway = true;
     }
+    // A bug report quotes this row, so it has to name the exact build.
+    if (label->text() == hermes::ui::ClientVersionLabel()) {
+      saw_client_version = true;
+    }
   }
   QVERIFY(saw_gateway);
+  QVERIFY(saw_client_version);
 
   nav->setCurrentRow(row_for(QStringLiteral("sessions")));
   auto* list = view.findChild<QListWidget*>(QStringLiteral("settingsSessions"));

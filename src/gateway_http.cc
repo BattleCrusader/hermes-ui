@@ -2,6 +2,8 @@
 
 #include "src/gateway_http.h"
 
+#include "src/client_identity.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -306,6 +308,9 @@ QNetworkRequest GatewayHttp::BuildRequest(const QUrl& url,
                                           const QByteArray& content_type) {
   QNetworkRequest request(url);
   request.setRawHeader("Accept", "application/json");
+  // Names the client and the exact build behind every request, so the gateway's
+  // logs can tell one native build from another.
+  request.setRawHeader("User-Agent", ClientUserAgent().toUtf8());
   if (!ticket.isEmpty()) {
     request.setRawHeader("X-Hermes-Gateway-Ticket", ticket.toUtf8());
   }
