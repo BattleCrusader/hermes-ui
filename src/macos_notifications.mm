@@ -7,13 +7,35 @@
 #include <QByteArray>
 #include <QString>
 
+#include <functional>
+
 namespace {
+
+// The delivered banner's origin, so a click can reopen the chat it is about.
+NSString* const kProfileKey = @"profile";
+NSString* const kSessionKey = @"session_id";
+NSString* const kProjectKey = @"project_id";
 
 NSString* ToNSString(const QString& value) {
   const QByteArray utf8 = value.toUtf8();
   return [[NSString alloc] initWithBytes:utf8.constData()
                                   length:static_cast<NSUInteger>(utf8.size())
                                 encoding:NSUTF8StringEncoding];
+}
+
+QString FromNSString(id value) {
+  if (![value isKindOfClass:[NSString class]]) {
+    return {};
+  }
+  return QString::fromUtf8([value UTF8String]);
+}
+
+using ActivationHandler =
+    std::function<void(const QString&, const QString&, const QString&)>;
+
+ActivationHandler& Handler() {
+  static ActivationHandler handler;
+  return handler;
 }
 
 }  // namespace
@@ -34,12 +56,34 @@ NSString* ToNSString(const QString& value) {
 - (void)userNotificationCenter:(NSUserNotificationCenter*)center
        didActivateNotification:(NSUserNotification*)notification {
   [NSApp activateIgnoringOtherApps:YES];
+  // "Closed" and "dismissed" arrive here too; only a real click on the banner
+  // (or its reply field) means "take me there".
+  const NSUserNotificationActivationType activation =
+      notification.activationType;
+  if (activation != NSUserNotificationActivationTypeContentsClicked &&
+      activation != NSUserNotificationActivationTypeActionButtonClicked &&
+      activation != NSUserNotificationActivationTypeReplied) {
+    return;
+  }
+  const ActivationHandler& handler = Handler();
+  if (!handler) {
+    return;
+  }
+  NSDictionary* info = notification.userInfo;
+  handler(FromNSString(info[kProfileKey]), FromNSString(info[kSessionKey]),
+          FromNSString(info[kProjectKey]));
 }
 
 @end
 
+void MacSetNotificationActivationHandler(ActivationHandler handler) {
+  Handler() = std::move(handler);
+}
+
 bool MacShowNotification(const QString& title, const QString& body,
-                         bool silent, QString* error) {
+                         const QString& profile, const QString& session_id,
+                         const QString& project_id, bool silent,
+                         QString* error) {
   @autoreleasepool {
     @try {
       NSUserNotificationCenter* center =
@@ -63,6 +107,11 @@ bool MacShowNotification(const QString& title, const QString& body,
       if (!silent) {
         notification.soundName = NSUserNotificationDefaultSoundName;
       }
+      notification.userInfo = @{
+        kProfileKey : ToNSString(profile),
+        kSessionKey : ToNSString(session_id),
+        kProjectKey : ToNSString(project_id),
+      };
       [center deliverNotification:notification];
       return true;
     } @catch (NSException* exception) {

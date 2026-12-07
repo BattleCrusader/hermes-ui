@@ -62,9 +62,10 @@
 #include "src/model.h"
 #include "src/model_visibility.h"
 #include "src/native_prefs.h"
-#include "src/pending_prompt_tracker.h"
+#include "src/notification_nav.h"
 #include "src/notification_prefs.h"
 #include "src/notification_text.h"
+#include "src/pending_prompt_tracker.h"
 #include "src/preferences_dialog.h"
 #include "src/profile_selection.h"
 #include "src/project_appearance.h"
@@ -136,6 +137,7 @@ class PreferencesTest : public QObject {
   void composerMentionsCompletePathsAndPromoteRefs();
   void notificationPolicyMatchesDesktopAttentionRules();
   void notificationPromptSummaryKeepsTheOpeningPrompt();
+  void clickedNotificationFindsItsChatThenProjectThenProfile();
   void turnOutcomeSeparatesSyncErrorsFromTurnFailures();
   void startedAdmissionOwnsRunStatus();
   void settledStopOwnsTheStatus();
@@ -4876,6 +4878,114 @@ void PreferencesTest::notificationPromptSummaryKeepsTheOpeningPrompt() {
   QVERIFY(summary.size() <= 140);
   QVERIFY(summary.endsWith(QChar(0x2026)));
   QVERIFY(!summary.contains(QLatin1Char('\n')));
+}
+
+void PreferencesTest::clickedNotificationFindsItsChatThenProjectThenProfile() {
+  using hermes::ui::NotificationRoute;
+  using hermes::ui::NotificationRouteKind;
+  using hermes::ui::NotificationTarget;
+  using hermes::ui::ProfileSnapshot;
+  using hermes::ui::ProjectIdForSession;
+  using hermes::ui::ProjectNode;
+  using hermes::ui::ProjectsState;
+  using hermes::ui::ResolveNotificationRoute;
+  using hermes::ui::SessionSummary;
+
+  ProfileSnapshot profile;
+  profile.name = QStringLiteral("aether");
+  SessionSummary live;
+  live.id = QStringLiteral("session-live");
+  live.title = QStringLiteral("Fix the login bug");
+  SessionSummary tagged;
+  tagged.id = QStringLiteral("session-tagged");
+  tagged.project_id = QStringLiteral("proj-tagged");
+  profile.sessions.push_back(live);
+  profile.sessions.push_back(tagged);
+
+  ProjectsState projects;
+  projects.loaded = true;
+  ProjectNode project;
+  project.id = QStringLiteral("proj-web");
+  project.label = QStringLiteral("Web");
+  project.session_ids = QStringList{QStringLiteral("session-gone"), live.id};
+  // The synthetic Home bucket lists unclaimed chats; it is a view, not a
+  // workspace a click should land in.
+  ProjectNode home;
+  home.id = QStringLiteral("home");
+  home.is_no_project = true;
+  home.session_ids = QStringList{QStringLiteral("session-unclaimed")};
+  projects.tree.push_back(project);
+  projects.tree.push_back(home);
+
+  // The chat still exists: the click reopens it, whatever the banner captured.
+  NotificationTarget target;
+  target.profile = profile.name;
+  target.session_id = live.id;
+  NotificationRoute route =
+      ResolveNotificationRoute(target, &profile, &projects);
+  QCOMPARE(route.kind, NotificationRouteKind::kSession);
+  QCOMPARE(route.profile, profile.name);
+  QCOMPARE(route.session_id, live.id);
+
+  // Chat deleted, nothing captured at delivery: the tree's own membership is
+  // still enough to land on the project that held it.
+  NotificationTarget deleted;
+  deleted.profile = profile.name;
+  deleted.session_id = QStringLiteral("session-gone");
+  route = ResolveNotificationRoute(deleted, &profile, &projects);
+  QCOMPARE(route.kind, NotificationRouteKind::kProject);
+  QCOMPARE(route.project_id, project.id);
+
+  // Chat deleted while the tree was still loading: the captured project is
+  // trusted, because nothing live can confirm it yet.
+  deleted.project_id = project.id;
+  ProjectsState loading;
+  loading.loaded = false;
+  route = ResolveNotificationRoute(deleted, &profile, &loading);
+  QCOMPARE(route.kind, NotificationRouteKind::kProject);
+  QCOMPARE(route.project_id, project.id);
+
+  // A captured project the live tree contradicts loses to the tree.
+  deleted.project_id = QStringLiteral("proj-deleted");
+  route = ResolveNotificationRoute(deleted, &profile, &projects);
+  QCOMPARE(route.kind, NotificationRouteKind::kProject);
+  QCOMPARE(route.project_id, project.id);
+
+  // Both the chat and its project are gone: fall back to the profile rather
+  // than opening an empty project.
+  NotificationTarget vanished;
+  vanished.profile = profile.name;
+  vanished.session_id = QStringLiteral("session-nowhere");
+  vanished.project_id = QStringLiteral("proj-deleted");
+  route = ResolveNotificationRoute(vanished, &profile, &projects);
+  QCOMPARE(route.kind, NotificationRouteKind::kProfile);
+  QCOMPARE(route.profile, profile.name);
+  QVERIFY(route.project_id.isEmpty());
+
+  // A chat that only Home claims has no project to show either.
+  NotificationTarget unclaimed;
+  unclaimed.profile = profile.name;
+  unclaimed.session_id = QStringLiteral("session-unclaimed");
+  route = ResolveNotificationRoute(unclaimed, &profile, &projects);
+  QCOMPARE(route.kind, NotificationRouteKind::kProfile);
+
+  // A profile that is no longer served, and an empty target, both no-op.
+  NotificationTarget orphan;
+  orphan.profile = QStringLiteral("retired");
+  orphan.session_id = live.id;
+  QCOMPARE(ResolveNotificationRoute(orphan, nullptr, nullptr).kind,
+           NotificationRouteKind::kIgnore);
+  QCOMPARE(
+      ResolveNotificationRoute(NotificationTarget(), &profile, &projects).kind,
+      NotificationRouteKind::kIgnore);
+
+  // What a banner captures at delivery: the tree's membership first, then the
+  // session row's own tag (a local `session.create` names its project before
+  // `projects.tree` has claimed the chat).
+  QCOMPARE(ProjectIdForSession(profile, &projects, live.id), project.id);
+  QCOMPARE(ProjectIdForSession(profile, &projects, tagged.id),
+           QStringLiteral("proj-tagged"));
+  QVERIFY(ProjectIdForSession(profile, &projects, QString()).isEmpty());
 }
 
 void PreferencesTest::turnOutcomeSeparatesSyncErrorsFromTurnFailures() {

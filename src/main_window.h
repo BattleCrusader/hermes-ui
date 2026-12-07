@@ -16,6 +16,7 @@
 #include "src/appearance_prefs.h"
 #include "src/background_task.h"
 #include "src/model.h"
+#include "src/notification_nav.h"
 #include "src/notification_prefs.h"
 #include "src/projects.h"
 #include "src/supervisor.h"
@@ -100,6 +101,9 @@ class MainWindow : public QWidget {
   void PinSessionForProbe(const QString& session_id);
   void AttachFileForProbe(const QString& local_path);
   void SelectSessionForProbe(const QString& session_id);
+  // Probe hook: hand the shell the payload an OS banner would carry, so the
+  // click path can be exercised without a mouse and a real notification.
+  void OpenNotificationTargetForProbe(const QString& target);
   void ShowDemoTranscript();
   void SetComposerTextForProbe(const QString& text);
   void RunSlashForProbe(const QString& command);
@@ -135,6 +139,14 @@ class MainWindow : public QWidget {
   void UpdateSidebarChips();
   void UpdateStatus();
   void CheckProfileCompletions();
+  // A clicked OS notification: reopen its chat, else the project that held it,
+  // else the profile it ran under.
+  void OpenNotificationTarget(const NotificationTarget& target);
+  // Project to remember on a completion/approval banner so a click can still
+  // find the workspace after the chat itself is gone.
+  QString NotificationProjectId(const ProfileSnapshot& snapshot,
+                                const QString& session_id) const;
+  int ProfileIndexOfName(const QString& name) const;
   void ShowQueuedPromptsDialog();
   void RecordSteeredPrompt(const QString& text);
   // Gateway-owned pending admissions are the queue; legacy local entries only

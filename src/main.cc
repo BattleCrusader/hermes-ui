@@ -257,6 +257,11 @@ int main(int argc, char* argv[]) {
       QStringLiteral("session"),
       QStringLiteral("Open this session id at startup (verification)."),
       QStringLiteral("id"));
+  const QCommandLineOption notification_option(
+      QStringLiteral("notification"),
+      QStringLiteral("Click a delivered OS notification: "
+                     "profile|session|project (verification)."),
+      QStringLiteral("target"));
   const QCommandLineOption attach_option(
       QStringLiteral("attach"),
       QStringLiteral("Upload a file through the composer attach path and exit "
@@ -288,6 +293,7 @@ int main(int argc, char* argv[]) {
   parser.addOption(pin_option);
   parser.addOption(attach_option);
   parser.addOption(session_option);
+  parser.addOption(notification_option);
   parser.addOption(demo_option);
   parser.addOption(key_audit_option);
   parser.addOption(composer_text_option);
@@ -331,6 +337,12 @@ int main(int argc, char* argv[]) {
     });
   }
 
+  if (parser.isSet(notification_option)) {
+    const QString target = parser.value(notification_option);
+    QTimer::singleShot(2500, &window, [&window, target]() {
+      window.OpenNotificationTargetForProbe(target);
+    });
+  }
   if (parser.isSet(new_session_option)) {
     QTimer::singleShot(250, &window, [&window]() { window.NewSession(); });
   }

@@ -167,6 +167,7 @@ add_executable(hermes_ui MACOSX_BUNDLE
   src/kanban_view.cc
   src/native_prefs.cc
   src/notification_prefs.cc
+  src/notification_nav.cc
   src/notification_service.cc
   src/widget_theme.cc
   src/composer.cc
@@ -283,6 +284,7 @@ add_executable(hermes_ui_tests
   src/gateway_events.cc
   src/audio_data_url.cc
   src/notification_prefs.cc
+  src/notification_nav.cc
   src/native_prefs.cc
   src/slash_commands.cc
   src/prompt_submit.cc

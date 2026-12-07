@@ -611,7 +611,10 @@ void MainWindow::BuildUi() {
                    [this]() { PersistPaneLayout(); });
   ApplyPaneLayout(true);
 
-  notifications_ = std::make_unique<NotificationService>(this);
+  notifications_ = std::make_unique<NotificationService>();
+  notifications_->on_activate = [this](const NotificationTarget& target) {
+    OpenNotificationTarget(target);
+  };
   completion_sound_enabled_ =
       NativePref(QStringLiteral("completion_sound")) != QStringLiteral("0");
   completion_flash_enabled_ =
@@ -3630,6 +3633,30 @@ void MainWindow::SelectSessionForProbe(const QString& session_id) {
   ClearPinnedContext();
 }
 
+void MainWindow::OpenNotificationTargetForProbe(const QString& target) {
+  const QStringList parts = target.split(QLatin1Char('|'));
+  NotificationTarget parsed;
+  if (parts.size() > 0) {
+    parsed.profile = parts.at(0);
+  }
+  if (parts.size() > 1) {
+    parsed.session_id = parts.at(1);
+  }
+  if (parts.size() > 2) {
+    parsed.project_id = parts.at(2);
+  }
+  OpenNotificationTarget(parsed);
+  const auto snapshot = supervisor_.ActiveSnapshot();
+  qInfo(
+      "notification click profile=%s session=%s project=%s -> profile=%s "
+      "selected=%s scope=%s",
+      qUtf8Printable(parsed.profile), qUtf8Printable(parsed.session_id),
+      qUtf8Printable(parsed.project_id),
+      snapshot ? qUtf8Printable(snapshot->name) : "-",
+      snapshot ? qUtf8Printable(snapshot->selected_session_id) : "-",
+      qUtf8Printable(project_scope_));
+}
+
 void MainWindow::AttachFileForProbe(const QString& local_path) {
   supervisor_.AttachFile(supervisor_.active_index(), local_path);
 }
@@ -5816,6 +5843,91 @@ void MainWindow::ApplyVoiceState(const ProfileSnapshot& snapshot) {
           .arg(transcript.size()));
 }
 
+int MainWindow::ProfileIndexOfName(const QString& name) const {
+  for (int index = 0; index < supervisor_.profile_count(); ++index) {
+    if (supervisor_.ProfileName(index) == name) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+QString MainWindow::NotificationProjectId(const ProfileSnapshot& snapshot,
+                                          const QString& session_id) const {
+  // Only the profile the shell has loaded carries a project tree; a background
+  // profile's notification falls back to whatever its own session row says.
+  const ProjectsState* projects =
+      project_state_.profile == snapshot.name ? &project_state_ : nullptr;
+  return ProjectIdForSession(snapshot, projects, session_id);
+}
+
+void MainWindow::OpenNotificationTarget(const NotificationTarget& target) {
+  if (target.IsEmpty() || demo_mode_) {
+    return;
+  }
+  if (isMinimized()) {
+    showNormal();
+  }
+  show();
+  raise();
+  activateWindow();
+
+  const int index = ProfileIndexOfName(target.profile);
+  if (index < 0) {
+    status_bar_->ShowTransient(
+        QStringLiteral("That notification's profile is no longer available"));
+    return;
+  }
+  if (index != supervisor_.active_index()) {
+    // ActivateProfile also re-keys the project tree onto the new profile, so
+    // the project fallback below sees that profile's own workspaces.
+    ActivateProfile(index);
+  }
+
+  const auto snapshot = supervisor_.SnapshotAt(index);
+  const ProjectsState* projects = nullptr;
+  if (snapshot != nullptr && project_state_.profile == snapshot->name) {
+    projects = &project_state_;
+  }
+  const NotificationRoute route =
+      ResolveNotificationRoute(target, snapshot.get(), projects);
+  const QString profile_label = supervisor_.ProfileLabel(index);
+  switch (route.kind) {
+    case NotificationRouteKind::kSession:
+      supervisor_.SelectSession(index, route.session_id);
+      ClearPinnedContext();
+      if (settings_view_ != nullptr && settings_view_->IsOpen()) {
+        settings_view_->hide();
+      }
+      if (pages_view_ != nullptr && pages_view_->isVisible()) {
+        pages_view_->hide();
+        chat_view_->show();
+        if (composer_host_ != nullptr) {
+          composer_host_->show();
+        }
+        sidebar_->SetActivePage(QString());
+      }
+      Refresh();
+      return;
+    case NotificationRouteKind::kProject:
+      // The chat is gone but its workspace is not: show that project's chats
+      // so the user can pick up there (or start the next one in it).
+      SetProjectScope(route.project_id, /*ensure_session=*/false);
+      status_bar_->ShowTransient(
+          QStringLiteral("That chat is gone \u2014 showing its project"));
+      return;
+    case NotificationRouteKind::kProfile:
+      status_bar_->ShowTransient(
+          QStringLiteral("That chat is gone \u2014 switched to %1")
+              .arg(profile_label));
+      return;
+    case NotificationRouteKind::kIgnore:
+      status_bar_->ShowTransient(
+          QStringLiteral("That notification is no longer available"));
+      return;
+  }
+}
+
 void MainWindow::CheckProfileCompletions() {
   const int count = supervisor_.profile_count();
   if (count <= 0) {
@@ -6101,8 +6213,12 @@ void MainWindow::OnGenerationFinished(
                          .arg(session_name, seconds)
                    : QStringLiteral("%1 \u00b7 %2s")
                          .arg(prompt_summary, seconds));
+    NotificationTarget target;
+    target.profile = snapshot.name;
+    target.session_id = session_id;
+    target.project_id = NotificationProjectId(snapshot, session_id);
     QString error;
-    notifications_->Show(title, body, prefs.mute_sounds, &error);
+    notifications_->ShowFor(target, title, body, prefs.mute_sounds, &error);
   }
   status_bar_->ShowTransient(QStringLiteral("%1 · %2 finished in %3s")
                                  .arg(profile_label, session_name, seconds));
@@ -6154,8 +6270,13 @@ void MainWindow::NotifyPendingRequests(const ProfileSnapshot& snapshot) {
     if (body.isEmpty()) {
       body = request.title.trimmed();
     }
+    NotificationTarget target;
+    target.profile = snapshot.name;
+    target.session_id = request.session_id;
+    target.project_id =
+        NotificationProjectId(snapshot, request.session_id);
     QString error;
-    notifications_->Show(title, body, prefs.mute_sounds, &error);
+    notifications_->ShowFor(target, title, body, prefs.mute_sounds, &error);
   }
   notified_requests_.intersect(live);
 }
