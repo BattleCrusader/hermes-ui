@@ -2,6 +2,7 @@
 
 #include "src/chat_view.h"
 
+#include <QAbstractButton>
 #include <QAbstractTextDocumentLayout>
 #include <QClipboard>
 #include <QContextMenuEvent>
@@ -3591,6 +3592,78 @@ void TranscriptWidget::PaintToolRow(QPainter& painter,
   }
 }
 
+namespace {
+
+// 34px is small enough to sit under the newest line without covering it and
+// large enough to hit with a thumb on a trackpad-driven cursor.
+constexpr int kJumpToLatestSize = 34;
+constexpr int kJumpToLatestMargin = 16;
+// A few pixels of slop: the transcript's own layout can leave the viewport a
+// pixel short of the true maximum while a reply streams.
+constexpr int kNewestLineSlack = 6;
+
+}  // namespace
+
+// Floats over the transcript when the reader has scrolled away from the newest
+// line: one click returns to it. Painted instead of styled so the circle keeps
+// its shape at any font scale and picks up the active theme's own colours.
+class JumpToLatestPill : public QAbstractButton {
+ public:
+  explicit JumpToLatestPill(QWidget* parent) : QAbstractButton(parent) {
+    setObjectName(QStringLiteral("jumpToLatest"));
+    setCursor(Qt::PointingHandCursor);
+    setFocusPolicy(Qt::NoFocus);
+    setToolTip(QStringLiteral("Jump to the latest reply"));
+    resize(kJumpToLatestSize, kJumpToLatestSize);
+  }
+
+  void SetTheme(const Theme& theme) {
+    theme_ = theme;
+    update();
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* event) override {
+    Q_UNUSED(event);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF body = QRectF(rect()).adjusted(2.5, 2.5, -2.5, -2.5);
+    const qreal radius = body.height() / 2.0;
+    DrawSoftShadow(painter, body, radius, 44, 8);
+    FillRounded(painter, body, radius,
+                hovered_ ? theme_.hover : theme_.surface_raised);
+    StrokeRounded(painter, body, radius, theme_.stroke_strong);
+    const QPointF centre = body.center();
+    QPainterPath chevron;
+    chevron.moveTo(centre.x() - 4.5, centre.y() - 2.0);
+    chevron.lineTo(centre.x(), centre.y() + 2.5);
+    chevron.lineTo(centre.x() + 4.5, centre.y() - 2.0);
+    QPen pen(theme_.foreground);
+    pen.setWidthF(1.6);
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    painter.setPen(pen);
+    painter.setBrush(Qt::NoBrush);
+    painter.drawPath(chevron);
+  }
+
+  void enterEvent(QEnterEvent* event) override {
+    Q_UNUSED(event);
+    hovered_ = true;
+    update();
+  }
+
+  void leaveEvent(QEvent* event) override {
+    Q_UNUSED(event);
+    hovered_ = false;
+    update();
+  }
+
+ private:
+  Theme theme_;
+  bool hovered_ = false;
+};
+
 ChatView::ChatView(const Theme& theme, QWidget* parent)
     : QScrollArea(parent), theme_(theme) {
   setFrameShape(QFrame::NoFrame);
@@ -3599,6 +3672,17 @@ ChatView::ChatView(const Theme& theme, QWidget* parent)
   setWidgetResizable(true);
   transcript_ = new TranscriptWidget(theme_, this);
   setWidget(transcript_);
+  // The pill floats above the transcript, so it is a child of the viewport:
+  // that rectangle stays put while the widget inside it scrolls.
+  jump_to_latest_ = new JumpToLatestPill(viewport());
+  jump_to_latest_->hide();
+  connect(jump_to_latest_, &QAbstractButton::clicked, this,
+          &ChatView::JumpToLatest);
+  QScrollBar* bar = verticalScrollBar();
+  connect(bar, &QScrollBar::valueChanged, this,
+          [this](int) { OnScrollValueChanged(); });
+  connect(bar, &QScrollBar::rangeChanged, this,
+          [this](int, int) { OnScrollRangeChanged(); });
   SetTheme(theme_);
 }
 
@@ -3654,6 +3738,9 @@ void ChatView::SetTheme(const Theme& theme) {
   setPalette(palette);
   setAutoFillBackground(true);
   viewport()->setAutoFillBackground(false);
+  if (jump_to_latest_ != nullptr) {
+    jump_to_latest_->SetTheme(theme_);
+  }
   setStyleSheet(
       QStringLiteral("QScrollArea { border: none; background: %1; }"
                      "QScrollBar:vertical { background: transparent; width: "
@@ -3732,28 +3819,106 @@ void ChatView::SetSnapshot(std::shared_ptr<const ProfileSnapshot> snapshot) {
     // Opening a different conversation is an explicit jump to its latest turn.
     // Re-enable following before the transcript is rebuilt so streaming in the
     // new session keeps the view pinned to the bottom too.
-    follow_bottom_ = true;
+    stick_to_bottom_ = true;
   }
-  QScrollBar* bar = verticalScrollBar();
-  // A session change must scroll even when the previous conversation was left
-  // near the top. The old at-bottom check would preserve that stale offset and
-  // make the new transcript open halfway up.
-  const bool at_bottom =
-      session_changed || (follow_bottom_ && bar->value() >= bar->maximum() - 6);
   transcript_->SetSnapshot(std::move(snapshot));
-  if (at_bottom) {
-    // The range grows when the transcript's fixed height lands, which can be
-    // after this call. Follow the bottom again on the next loop turn.
-    bar->setValue(bar->maximum());
-    QTimer::singleShot(0, this, [this]() {
-      QScrollBar* scroll_bar = verticalScrollBar();
-      scroll_bar->setValue(scroll_bar->maximum());
-    });
+  // Publishing never overrules the reader: a scrolled-up transcript keeps its
+  // offset through the whole stream, and a pinned one follows every token.
+  if (stick_to_bottom_) {
+    FollowNewestLineLater();
   }
+  UpdateJumpToLatest();
 }
 
 void ChatView::SetFollowBottom(bool follow_bottom) {
-  follow_bottom_ = follow_bottom;
+  stick_to_bottom_ = follow_bottom;
+  UpdateJumpToLatest();
+}
+
+bool ChatView::FollowsLatest() const { return stick_to_bottom_; }
+
+bool ChatView::JumpToLatestVisible() const {
+  return jump_to_latest_ != nullptr && jump_to_latest_->isVisible();
+}
+
+QRect ChatView::JumpToLatestRectForTest() const {
+  return jump_to_latest_ == nullptr ? QRect() : jump_to_latest_->geometry();
+}
+
+void ChatView::ClickJumpToLatestForTest() {
+  if (jump_to_latest_ != nullptr) {
+    jump_to_latest_->click();
+  }
+}
+
+bool ChatView::AtNewestLine() const {
+  const QScrollBar* bar = verticalScrollBar();
+  if (bar == nullptr || bar->maximum() <= 0) {
+    return true;
+  }
+  return bar->value() >= bar->maximum() - kNewestLineSlack;
+}
+
+void ChatView::FollowNewestLineLater() {
+  QScrollBar* bar = verticalScrollBar();
+  if (bar == nullptr) {
+    return;
+  }
+  bar->setValue(bar->maximum());
+  // The range grows when the transcript's fixed height lands, which can be
+  // after this call. Follow once more on the next loop turn, unless the reader
+  // scrolled away in between.
+  QTimer::singleShot(0, this, [this]() {
+    if (!stick_to_bottom_) {
+      return;
+    }
+    QScrollBar* scroll_bar = verticalScrollBar();
+    if (scroll_bar != nullptr) {
+      scroll_bar->setValue(scroll_bar->maximum());
+    }
+  });
+}
+
+void ChatView::JumpToLatest() {
+  stick_to_bottom_ = true;
+  FollowNewestLineLater();
+  UpdateJumpToLatest();
+}
+
+void ChatView::OnScrollValueChanged() {
+  // The scroll itself decides whether the transcript keeps following: leaving
+  // the newest line releases it, scrolling back to it re-pins it.
+  stick_to_bottom_ = AtNewestLine();
+  UpdateJumpToLatest();
+}
+
+void ChatView::OnScrollRangeChanged() {
+  // Growth is what a streaming reply looks like: the reply's own height lands
+  // before this signal, so the newest line can be kept in view immediately
+  // instead of one frame late.
+  QScrollBar* bar = verticalScrollBar();
+  if (bar != nullptr && stick_to_bottom_ && bar->value() < bar->maximum()) {
+    bar->setValue(bar->maximum());
+  }
+  UpdateJumpToLatest();
+}
+
+void ChatView::UpdateJumpToLatest() {
+  if (jump_to_latest_ == nullptr) {
+    return;
+  }
+  const QRect area = viewport()->rect();
+  jump_to_latest_->move(
+      (area.width() - jump_to_latest_->width()) / 2,
+      area.height() - jump_to_latest_->height() - kJumpToLatestMargin);
+  const QScrollBar* bar = verticalScrollBar();
+  const bool scrollable = bar != nullptr && bar->maximum() > 0;
+  if (!scrollable || AtNewestLine()) {
+    jump_to_latest_->hide();
+    return;
+  }
+  jump_to_latest_->show();
+  jump_to_latest_->raise();
 }
 
 void ChatView::EnsureSearchVisible() {
@@ -3771,7 +3936,6 @@ void ChatView::ScrollBy(int delta) {
   if (bar == nullptr) {
     return;
   }
-  follow_bottom_ = false;
   bar->setValue(bar->value() + delta);
 }
 
@@ -3784,7 +3948,8 @@ void ChatView::ScrollToMessageRow(qint64 row_id) {
     transcript_->update();
     return;
   }
-  follow_bottom_ = false;
+  // Jumping to a row is a scroll like any other: it keeps following only when
+  // the row happens to leave the viewport at the newest line.
   ensureVisible(0, static_cast<int>(rect.center().y()), 0, 120);
 }
 
@@ -3826,15 +3991,16 @@ int ChatView::CurrentSearchMatch() const {
   return transcript_ == nullptr ? -1 : transcript_->CurrentSearchMatch();
 }
 
-void ChatView::ScrollToTop() { verticalScrollBar()->setValue(0); }
+void ChatView::ScrollToTop() {
+  stick_to_bottom_ = false;
+  verticalScrollBar()->setValue(0);
+  UpdateJumpToLatest();
+}
 
 void ChatView::ScrollToBottom() {
-  QScrollBar* bar = verticalScrollBar();
-  bar->setValue(bar->maximum());
-  QTimer::singleShot(0, this, [this]() {
-    QScrollBar* scroll_bar = verticalScrollBar();
-    scroll_bar->setValue(scroll_bar->maximum());
-  });
+  stick_to_bottom_ = true;
+  FollowNewestLineLater();
+  UpdateJumpToLatest();
 }
 
 void ChatView::SetProfileName(const QString& name) {
@@ -3909,6 +4075,13 @@ void ChatView::TriggerMessageActionForTest(const QString& action,
 void ChatView::resizeEvent(QResizeEvent* event) {
   QScrollArea::resizeEvent(event);
   transcript_->Rebuild();
+  if (stick_to_bottom_) {
+    QScrollBar* bar = verticalScrollBar();
+    if (bar != nullptr) {
+      bar->setValue(bar->maximum());
+    }
+  }
+  UpdateJumpToLatest();
 }
 
 }  // namespace hermes::ui

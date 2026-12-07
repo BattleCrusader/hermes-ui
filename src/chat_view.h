@@ -17,6 +17,7 @@
 
 namespace hermes::ui {
 
+class JumpToLatestPill;
 class RequestBar;
 class TranscriptWidget;
 
@@ -71,6 +72,17 @@ class ChatView : public QScrollArea {
   void ScrollToBottom();
   // PageUp / PageDown and any other fractional scroll action.
   void ScrollBy(int delta);
+  // True while the viewport is pinned to the newest line. That is the default
+  // and stays true until the reader scrolls up, or until the shell clears it.
+  bool FollowsLatest() const;
+  // The round pill that returns to the newest line. It is shown whenever the
+  // reader is scrolled away from the bottom, busy turn or not.
+  bool JumpToLatestVisible() const;
+  QRect JumpToLatestRectForTest() const;
+  // Scroll back to the newest line and resume following it.
+  void JumpToLatest();
+  // Test seam: press the pill the way a mouse does.
+  void ClickJumpToLatestForTest();
   // Message actions are context-menu entries and painted chips. The handlers
   // let the shell open the editor / truncating resend without the transcript
   // owning session or gateway state.
@@ -128,10 +140,17 @@ class ChatView : public QScrollArea {
   void resizeEvent(QResizeEvent* event) override;
 
  private:
+  void OnScrollValueChanged();
+  void OnScrollRangeChanged();
+  void FollowNewestLineLater();
+  void UpdateJumpToLatest();
+  bool AtNewestLine() const;
+
   Theme theme_;
   TranscriptWidget* transcript_ = nullptr;
+  JumpToLatestPill* jump_to_latest_ = nullptr;
   QString session_id_;
-  bool follow_bottom_ = true;
+  bool stick_to_bottom_ = true;
   double chat_font_scale_ = 1.0;
 };
 

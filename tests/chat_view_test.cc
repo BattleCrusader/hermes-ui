@@ -17,6 +17,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTimer>
+#include <QWheelEvent>
 #include <QtTest>
 #include <algorithm>
 #include <memory>
@@ -261,6 +262,7 @@ class ChatViewTest : public QObject {
   void connectionDisplayCardUsesComposerText();
   void reactionFooterAddsTranscriptHeight();
   void sessionSwitchScrollsToLatestReply();
+  void streamingPinsLatestUntilTheReaderScrollsAway();
   void hoverActionRowMatchesDesktop();
   void everyMessageItemUsesHoverActionRow();
   void transcriptTextSelectionCopiesToClipboard();
@@ -2379,6 +2381,93 @@ void ChatViewTest::sessionSwitchScrollsToLatestReply() {
   view.SetSnapshot(LongSessionSnapshot(QStringLiteral("session-b"), 2));
   QTest::qWait(30);
   QCOMPARE(bar->value(), bar->maximum());
+}
+
+void ChatViewTest::streamingPinsLatestUntilTheReaderScrollsAway() {
+  hermes::ui::ChatView view(hermes::ui::Theme::Light());
+  view.resize(760, 420);
+  view.show();
+
+  view.SetSnapshot(LongSessionSnapshot(QStringLiteral("session-a"), 1));
+  QTest::qWait(30);
+  QScrollBar* bar = view.verticalScrollBar();
+  QVERIFY(bar->maximum() > 400);
+  QCOMPARE(bar->value(), bar->maximum());
+  QVERIFY(view.FollowsLatest());
+  // Nothing to jump to while the newest line is already on screen.
+  QVERIFY(!view.JumpToLatestVisible());
+
+  // A streaming reply grows the transcript one publish at a time. While the
+  // reader is at the bottom the view follows every publish, without waiting
+  // for another event-loop turn to notice the new height.
+  auto streaming = LongSessionSnapshot(QStringLiteral("session-a"), 2);
+  streaming->messages.back().streaming = true;
+  streaming->messages.back().blocks.back().text += QString(600, QChar('y'));
+  view.SetSnapshot(streaming);
+  QCOMPARE(bar->value(), bar->maximum());
+  QVERIFY(!view.JumpToLatestVisible());
+
+  // Publishing also queues a follow for the next loop turn, for heights that
+  // land late. The reader wheels up before that turn runs, so the pending
+  // follow has to be dropped instead of yanking them back to the bottom.
+  const int wheel_from = bar->value();
+  const QPoint centre = view.viewport()->rect().center();
+  const QPointF global_centre(view.viewport()->mapToGlobal(centre));
+  QWheelEvent wheel(QPointF(centre), global_centre, QPoint(), QPoint(0, 120),
+                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+  QApplication::sendEvent(view.viewport(), &wheel);
+  QTest::qWait(10);
+  QVERIFY2(bar->value() < wheel_from,
+           "a pending follow must not undo the reader's scroll");
+  QVERIFY(!view.FollowsLatest());
+  QVERIFY(view.JumpToLatestVisible());
+  const int paused = bar->value();
+  QTest::qWait(30);
+  QCOMPARE(bar->value(), paused);
+
+  // Growth keeps the reader's own offset while the pill is up.
+  auto more = LongSessionSnapshot(QStringLiteral("session-a"), 3);
+  more->messages.back().streaming = true;
+  more->messages.back().blocks.back().text += QString(600, QChar('z'));
+  view.SetSnapshot(more);
+  QTest::qWait(30);
+  QCOMPARE(bar->value(), paused);
+  QVERIFY(view.JumpToLatestVisible());
+  QVERIFY(bar->maximum() > paused);
+
+  // The pill is a round target that sits over the transcript, clear of the
+  // composer edge.
+  const QRect pill = view.JumpToLatestRectForTest();
+  const QRect area = view.viewport()->rect();
+  QVERIFY(area.contains(pill));
+  QCOMPARE(pill.width(), pill.height());
+  QVERIFY(pill.bottom() < area.bottom());
+
+  // Scrolling back down by hand re-pins the transcript: following is the
+  // reader's position, not a mode they have to remember to switch on.
+  bar->setValue(bar->maximum());
+  QVERIFY(view.FollowsLatest());
+  QVERIFY(!view.JumpToLatestVisible());
+
+  // Scrolled away again, the pill returns to the newest line and resumes
+  // following it.
+  view.ScrollToTop();
+  QVERIFY(!view.FollowsLatest());
+  QVERIFY(view.JumpToLatestVisible());
+  QVERIFY(bar->value() < bar->maximum());
+  view.ClickJumpToLatestForTest();
+  QCOMPARE(bar->value(), bar->maximum());
+  QVERIFY(view.FollowsLatest());
+  QVERIFY(!view.JumpToLatestVisible());
+
+  // Opening another conversation is an explicit jump to its latest turn, even
+  // from a reader who had scrolled up in the previous one.
+  view.ScrollToTop();
+  auto other = LongSessionSnapshot(QStringLiteral("session-b"), 4);
+  view.SetSnapshot(other);
+  QTest::qWait(30);
+  QCOMPARE(bar->value(), bar->maximum());
+  QVERIFY(view.FollowsLatest());
 }
 
 QTEST_MAIN(ChatViewTest)
