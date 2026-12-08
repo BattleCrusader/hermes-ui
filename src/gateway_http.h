@@ -10,6 +10,7 @@
 #include <QStringList>
 #include <QUrl>
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -92,6 +93,38 @@ class GatewayHttp {
                    QString* error, bool authenticate = true,
                    int timeout_ms = 0);
 
+  // One answer, delivered on the thread that asked for it.
+  struct Reply {
+    bool ok = false;
+    int status = 0;
+    QString error;
+    QJsonDocument document;
+  };
+  using ReplyCallback = std::function<void(const Reply&)>;
+  // Per-reply progress for a batch. `index` addresses the path, so a page can
+  // paint each source as it lands instead of waiting for the slowest one.
+  using BatchReplyCallback = std::function<void(int index, const Reply&)>;
+
+  // The non-blocking form of the verbs above: the manager stays on the
+  // transport thread and the answer is posted to `receiver`'s event loop, so
+  // the calling thread never leaves its own loop. That is the difference that
+  // matters on a profile thread, which owes its socket and its transcript
+  // every 50 ms, and on the UI thread, which owes the window a frame.
+  //
+  // `receiver` must outlive the answer. Qt drops a queued call whose receiver
+  // is gone, so a closed window is safe; Abort() drops the answers that were
+  // already in flight.
+  void GetJsonAsync(const QString& path, QObject* receiver,
+                    ReplyCallback on_reply, bool authenticate = true,
+                    int timeout_ms = 0);
+  void RequestJsonAsync(const QByteArray& method, const QString& path,
+                        const QJsonObject& body, QObject* receiver,
+                        ReplyCallback on_reply, bool authenticate = true,
+                        int timeout_ms = 0);
+  void GetJsonBatchAsync(const QStringList& paths, QObject* receiver,
+                         BatchReplyCallback on_reply, bool authenticate = true,
+                         int timeout_ms = 0);
+
   // Aborts every in-flight request. Safe from another thread: a caller parked
   // on a request cannot service its own abort.
   void Abort();
@@ -108,13 +141,16 @@ class GatewayHttp {
   // One request handled by the transport thread. `deliver` runs on the
   // transport thread exactly once, unless the caller abandons the job first.
   struct Job;
+  struct Request;
   struct Transport;
 
   // Off-thread path: post the request to the transport thread and wait.
   std::shared_ptr<Job> StartOffThread(
-      const QByteArray& method, const QUrl& url, const QString& ticket,
-      const QByteArray& body, const QByteArray& content_type, bool parse_json,
-      std::function<void(const Result&)> deliver);
+      const Request& request, std::function<void(const Result&)> deliver);
+  void StartAsync(const QByteArray& method, const QString& path,
+                  const QJsonObject& body, QObject* receiver,
+                  const BatchReplyCallback& on_reply, int index,
+                  bool authenticate, int timeout_ms, bool retried);
   Result AwaitJob(const std::shared_ptr<Job>& job, int timeout_ms);
   void FinishJob(const std::shared_ptr<Job>& job, const Result& result);
   void CancelJob(const std::shared_ptr<Job>& job);
@@ -129,11 +165,17 @@ class GatewayHttp {
   static bool PumpEventsOnThisThread();
   static QNetworkRequest BuildRequest(const QUrl& url, const QString& ticket,
                                       const QByteArray& body,
-                                      const QByteArray& content_type);
+                                      const QByteArray& content_type,
+                                      int transfer_timeout_ms = 0);
   static QNetworkReply* Send(QNetworkAccessManager* manager,
                              const QByteArray& method,
                              const QNetworkRequest& request,
                              const QByteArray& body);
+
+  // The endpoint a request is built from. Snapshot under the lock: a mint on a
+  // transport thread may replace it after a stale-instance failure.
+  GatewayEndpoint EndpointSnapshot();
+  void SetEndpoint(const GatewayEndpoint& endpoint);
 
   Result Perform(const QByteArray& method, const QUrl& url,
                  const QString& ticket, const QByteArray& body,
@@ -162,7 +204,14 @@ class GatewayHttp {
   // Jobs the transport thread still owes a result for. Guards `jobs_mutex_`
   // and `active_replies_`, both of which Abort may touch from any thread.
   std::mutex jobs_mutex_;
+  // A mint may rediscover the endpoint from a transport thread, so the origin
+  // every request is built from is read through this lock.
+  std::mutex endpoint_mutex_;
   std::vector<std::weak_ptr<Job>> jobs_;
+  // Bumped by Abort. An async answer posted before the bump is not delivered:
+  // the caller's state it was going to touch is on its way out.
+  std::shared_ptr<std::atomic<quint64>> abort_epoch_ =
+      std::make_shared<std::atomic<quint64>>(0);
 };
 
 }  // namespace hermes::ui

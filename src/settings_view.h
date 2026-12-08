@@ -132,6 +132,10 @@ class SettingsView : public QWidget {
   QJsonObject patch_;
   double last_font_scale_ = 0.0;
   QString last_keybinds_hash_;
+  // Fingerprint of the appearance keys, so a snapshot refresh does not restyle
+  // the window when nothing in the appearance page changed.
+  QString last_appearance_hash_;
+  bool appearance_published_ = false;
   QString memory_config_requested_;
   QHash<QString, QString> subpage_by_section_;
   PluginsPageState plugins_page_state_;

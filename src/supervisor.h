@@ -267,6 +267,7 @@ class Supervisor {
 
   RequestScope CurrentRequestScope() const;
   void LoadProfiles();
+  void FetchGatewayVersionAsync();
   void StartWorker(Entry* entry);
   bool StartRelay(Entry* entry);
   void StopRelay(Entry* entry);
@@ -298,6 +299,9 @@ class Supervisor {
   std::vector<QThread*> retired_relay_threads_;
   int active_index_ = 0;
   bool enable_streaming_ = true;
+  // Owns the thread affinity for background work, so an answer is delivered on
+  // the thread that made this supervisor rather than wherever the pool ran.
+  QObject* task_context_ = nullptr;
   bool started_ = false;
   bool stopped_ = false;
   GatewayEndpoint endpoint_;

@@ -23,6 +23,7 @@
 #include "src/gateway_http.h"
 #include "src/gateway_socket.h"
 #include "src/main_window.h"
+#include "src/stall_monitor.h"
 #include "src/theme.h"
 
 namespace {
@@ -325,7 +326,13 @@ int main(int argc, char* argv[]) {
           ? hermes::ui::ThemeMode::kDark
           : hermes::ui::ThemeMode::kLight;
 
+  hermes::ui::StallMonitor::Install(QStringLiteral("gui"));
+  // Building the window is the one startup cost that has to happen before the
+  // first frame; name it so a probe can tell it apart from a blocked read.
+  hermes::ui::StallMonitor::Activity building(
+      QStringLiteral("build main window"));
   hermes::ui::MainWindow window(mode, !parser.isSet(static_option));
+  building.End();
   window.SetAutoApprove(parser.isSet(auto_approve_option));
   window.SetAutoClarify(parser.value(auto_clarify_option));
   window.show();

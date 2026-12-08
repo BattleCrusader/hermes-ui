@@ -1,9 +1,14 @@
 // Copyright 2026 The Hermes Qt Spike Authors.
 
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSemaphore>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QThread>
+#include <QTimer>
 #include <QtTest>
 
 #include <atomic>
@@ -30,6 +35,49 @@ QJsonValue FindKey(const QJsonObject& object, const QString& key) {
   return current;
 }
 
+// A gateway that takes its time: every request is answered with `payload` after
+// `delay_ms`. A caller that waits has no choice but to sit there; a caller that
+// does not wait should keep running its own loop in the meantime.
+class SlowHttpServer : public QTcpServer {
+ public:
+  SlowHttpServer(QByteArray payload, int delay_ms)
+      : payload_(std::move(payload)), delay_ms_(delay_ms) {}
+
+ protected:
+  void incomingConnection(qintptr handle) override {
+    auto* socket = new QTcpSocket(this);
+    if (!socket->setSocketDescriptor(handle)) {
+      delete socket;
+      return;
+    }
+    connect(socket, &QTcpSocket::readyRead, socket, [this, socket]() {
+      if (socket->property("answered").toBool()) {
+        return;
+      }
+      if (!socket->readAll().contains("\r\n\r\n")) {
+        return;
+      }
+      socket->setProperty("answered", true);
+      QTimer::singleShot(delay_ms_, socket, [this, socket]() {
+        QByteArray response = "HTTP/1.1 200 OK\r\n";
+        response += "Content-Type: application/json\r\n";
+        response += "Content-Length: " + QByteArray::number(payload_.size());
+        response += "\r\nConnection: close\r\n\r\n";
+        response += payload_;
+        socket->write(response);
+        socket->flush();
+        socket->disconnectFromHost();
+      });
+    });
+    connect(socket, &QTcpSocket::disconnected, socket,
+            &QObject::deleteLater);
+  }
+
+ private:
+  QByteArray payload_;
+  int delay_ms_ = 0;
+};
+
 }  // namespace
 
 // Live contract test: GET the sparse config, write the *same* scalar back with
@@ -46,6 +94,9 @@ class GatewayConfigTest : public QObject {
   void staleRuntimeErrorRequiresRediscovery();
   void staleInstanceRediscoveryRetriesRequest();
   void offLoopRequestDoesNotReenterQueuedSlots();
+  void asyncRequestLeavesTheCallerFree();
+  void asyncBatchReportsEveryIndex();
+  void abortDropsAnswersAlreadyInFlight();
 };
 
 void GatewayConfigTest::staleRuntimeErrorRequiresRediscovery() {
@@ -298,6 +349,108 @@ void GatewayConfigTest::offLoopRequestDoesNotReenterQueuedSlots() {
   thread->wait();
   delete context;
   delete thread;
+}
+
+void GatewayConfigTest::asyncRequestLeavesTheCallerFree() {
+  SlowHttpServer server(QByteArrayLiteral(R"({"version":"9.9.9"})"), 300);
+  QVERIFY(server.listen(QHostAddress::LocalHost));
+  hermes::ui::GatewayEndpoint endpoint;
+  endpoint.api_origin = QStringLiteral("http://127.0.0.1:%1")
+                            .arg(server.serverPort());
+  endpoint.instance_id = QStringLiteral("test");
+  hermes::ui::GatewayHttp http(hermes::ui::HermesHome(),
+                               QStringLiteral("default"), endpoint);
+
+  int replies = 0;
+  int beats = 0;
+  hermes::ui::GatewayHttp::Reply answer;
+  QEventLoop loop;
+  QTimer heartbeat;
+  heartbeat.setInterval(20);
+  connect(&heartbeat, &QTimer::timeout, &loop, [&beats]() { ++beats; });
+
+  QElapsedTimer call;
+  call.start();
+  http.GetJsonAsync(
+      QStringLiteral("/api/status"), this,
+      [&](const hermes::ui::GatewayHttp::Reply& reply) {
+        answer = reply;
+        ++replies;
+        loop.quit();
+      },
+      /*authenticate=*/false);
+  const qint64 returned_after = call.elapsed();
+  heartbeat.start();
+  if (replies == 0) {
+    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+    loop.exec();
+  }
+  heartbeat.stop();
+
+  // The call itself returned at once, and the caller's own loop kept running
+  // while the answer was outstanding: that is the whole point of the async
+  // verbs, and it is what a profile thread needs to keep streaming.
+  QVERIFY2(returned_after < 100, qPrintable(QString::number(returned_after)));
+  QVERIFY2(beats >= 3, qPrintable(QString::number(beats)));
+  QCOMPARE(replies, 1);
+  QVERIFY(answer.ok);
+  QCOMPARE(answer.document.object().value(QStringLiteral("version")).toString(),
+           QStringLiteral("9.9.9"));
+}
+
+void GatewayConfigTest::asyncBatchReportsEveryIndex() {
+  SlowHttpServer server(QByteArrayLiteral(R"({"ok":true})"), 40);
+  QVERIFY(server.listen(QHostAddress::LocalHost));
+  hermes::ui::GatewayEndpoint endpoint;
+  endpoint.api_origin = QStringLiteral("http://127.0.0.1:%1")
+                            .arg(server.serverPort());
+  endpoint.instance_id = QStringLiteral("test");
+  hermes::ui::GatewayHttp http(hermes::ui::HermesHome(),
+                               QStringLiteral("default"), endpoint);
+
+  const QStringList paths = {QStringLiteral("/api/a"), QStringLiteral("/api/b"),
+                             QStringLiteral("/api/c")};
+  QVector<int> seen;
+  QEventLoop loop;
+  http.GetJsonBatchAsync(
+      paths, this,
+      [&](int index, const hermes::ui::GatewayHttp::Reply& reply) {
+        QVERIFY(reply.ok);
+        seen.push_back(index);
+        if (seen.size() == paths.size()) {
+          loop.quit();
+        }
+      },
+      /*authenticate=*/false);
+  QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+  loop.exec();
+
+  QCOMPARE(seen.size(), paths.size());
+  std::sort(seen.begin(), seen.end());
+  QCOMPARE(seen, (QVector<int>{0, 1, 2}));
+}
+
+void GatewayConfigTest::abortDropsAnswersAlreadyInFlight() {
+  SlowHttpServer server(QByteArrayLiteral(R"({"ok":true})"), 200);
+  QVERIFY(server.listen(QHostAddress::LocalHost));
+  hermes::ui::GatewayEndpoint endpoint;
+  endpoint.api_origin = QStringLiteral("http://127.0.0.1:%1")
+                            .arg(server.serverPort());
+  endpoint.instance_id = QStringLiteral("test");
+  hermes::ui::GatewayHttp http(hermes::ui::HermesHome(),
+                               QStringLiteral("default"), endpoint);
+
+  int replies = 0;
+  http.GetJsonAsync(
+      QStringLiteral("/api/status"), this,
+      [&replies](const hermes::ui::GatewayHttp::Reply&) { ++replies; },
+      /*authenticate=*/false);
+  http.Abort();
+  QTest::qWait(600);
+
+  // A worker that aborts is on its way to a new session or a new profile; the
+  // answer it no longer wants must not land on the state it is rebuilding.
+  QCOMPARE(replies, 0);
 }
 
 QTEST_MAIN(GatewayConfigTest)

@@ -730,8 +730,34 @@ void SettingsView::PublishPreferences() {
     last_font_scale_ = scale;
     on_font_scale(scale);
   }
-  if (on_appearance) {
-    on_appearance();
+  // Re-applying the appearance restyles every widget in the window, and this
+  // runs on every snapshot refresh. Only the keys the appearance page actually
+  // reads may trigger it.
+  static const char* const kAppearanceKeys[] = {
+      "native.font_scale",
+      "appearance.chat_text_scale",
+      "appearance.message_width",
+      "appearance.show_timestamps",
+      "appearance.reasoning_collapsed",
+      "appearance.session_density",
+      "appearance.ui_font",
+      "appearance.mono_font",
+      "appearance.user_bubble_transparency",
+      "appearance.window_opacity",
+      "appearance.animations",
+      "appearance.code_scale",
+  };
+  QString appearance;
+  for (const char* key : kAppearanceKeys) {
+    appearance += QLatin1String(key) + QLatin1Char('=') +
+                  NativePref(QLatin1String(key)) + QLatin1Char(';');
+  }
+  if (!appearance_published_ || appearance != last_appearance_hash_) {
+    appearance_published_ = true;
+    last_appearance_hash_ = appearance;
+    if (on_appearance) {
+      on_appearance();
+    }
   }
 }
 

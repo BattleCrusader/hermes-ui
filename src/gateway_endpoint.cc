@@ -2,6 +2,8 @@
 
 #include "src/gateway_endpoint.h"
 
+#include "src/stall_monitor.h"
+
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -98,6 +100,8 @@ QString ControlSocketPath(const QString& home, QString* error) {
 
 bool QueryControl(const QString& home, const QJsonObject& request,
                   QJsonObject* result, QString* error) {
+  StallMonitor::Activity activity(QStringLiteral("control %1").arg(
+      request.value(QStringLiteral("verb")).toString()));
   QString path_error;
   const QString path = ControlSocketPath(home, &path_error);
   if (path.isEmpty()) {

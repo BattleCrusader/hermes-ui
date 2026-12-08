@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "src/background_task.h"
 #include "src/gateway_protocol.h"
 #include "src/prompt_submit.h"
 
@@ -51,26 +52,64 @@ bool GatewaySocket::IsConnected() const {
 }
 
 void GatewaySocket::Connect() {
-  if (shutting_down_ || socket_.state() != QAbstractSocket::UnconnectedState) {
+  if (shutting_down_ || connecting_ ||
+      socket_.state() != QAbstractSocket::UnconnectedState) {
     return;
   }
-  QString ticket;
-  QString error;
-  if (!RequestTicket(home_, profile_name_, endpoint_,
-                     QStringLiteral("interactive"), &ticket, &error)) {
-    // A gateway restart leaves the same control socket and API origin but a
-    // new instance id. Discover it once before backing off, or every
-    // reconnect would keep presenting the old instance's ticket.
-    if ((endpoint_.valid() && !IsStaleEndpointError(error)) ||
-        !DiscoverEndpoint(&endpoint_, &error) ||
-        !RequestTicket(home_, profile_name_, endpoint_,
-                       QStringLiteral("interactive"), &ticket, &error)) {
-      emit SocketError(error);
-      ScheduleReconnect();
-      return;
-    }
-  }
+  // The ticket is a control-socket round trip that takes anywhere from five
+  // milliseconds to a second, depending on how busy the gateway is. Mint it on
+  // the pool: the thread that owns this socket is the thread that owns the
+  // chat, and it has better things to do than wait for a string.
+  connecting_ = true;
+  auto resolved = std::make_shared<GatewayEndpoint>(endpoint_);
+  // The mint runs on the pool, so it must not reach back into this object for
+  // its identity: a socket that is closed while the ticket is in flight would
+  // leave the closure reading freed members.
+  const QString home = home_;
+  const QString profile = profile_name_;
+  RunBackground(
+      this,
+      [home, profile, resolved]() {
+        BackgroundResult result;
+        QString ticket;
+        QString error;
+        if (!RequestTicket(home, profile, *resolved,
+                           QStringLiteral("interactive"), &ticket, &error)) {
+          // A gateway restart leaves the same control socket and API origin
+          // but a new instance id. Discover it once before backing off, or
+          // every reconnect would keep presenting the old instance's ticket.
+          if ((resolved->valid() && !IsStaleEndpointError(error)) ||
+              !DiscoverEndpoint(resolved.get(), &error) ||
+              !RequestTicket(home, profile, *resolved,
+                             QStringLiteral("interactive"), &ticket, &error)) {
+            result.error = error;
+            return result;
+          }
+        }
+        result.data = QJsonObject{{QStringLiteral("ticket"), ticket}};
+        return result;
+      },
+      [this, resolved](const BackgroundResult& result) {
+        connecting_ = false;
+        if (shutting_down_) {
+          return;
+        }
+        if (!result.ok()) {
+          emit SocketError(result.error);
+          ScheduleReconnect();
+          return;
+        }
+        endpoint_ = *resolved;
+        const QString ticket =
+            result.data.value(QStringLiteral("ticket")).toString();
+        OpenSocket(ticket);
+      });
+}
 
+void GatewaySocket::OpenSocket(const QString& ticket) {
+  if (shutting_down_) {
+    return;
+  }
   QUrl url(endpoint_.api_origin);
   if (url.scheme() == QStringLiteral("https")) {
     url.setScheme(QStringLiteral("wss"));

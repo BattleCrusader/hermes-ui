@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "src/audio_data_url.h"
+#include "src/background_task.h"
 #include "src/cache_store.h"
 #include "src/gateway_events.h"
 #include "src/gateway_http.h"
@@ -30,6 +31,7 @@
 #include "src/prompt_submit.h"
 #include "src/session_usage.h"
 #include "src/slash_commands.h"
+#include "src/stall_monitor.h"
 #include "src/turn_outcome.h"
 
 namespace hermes::ui {
@@ -299,6 +301,9 @@ void ProfileWorker::Start() {
   // profile home only names the authority in the ticket request.
   http_ = new GatewayHttp(HermesHome(), name_, endpoint_);
   abort_target_.store(http_);
+  // This thread owns a live socket and the transcript's state. Anything that
+  // blocks it delays the chat, so watch it whenever probing is on.
+  StallMonitor::Install(QStringLiteral("worker-%1").arg(name_));
 
   refresh_timer_ = new QTimer(this);
   refresh_timer_->setInterval(10000);
@@ -469,6 +474,7 @@ void ProfileWorker::RequestResume(const QString& stored_session_id) {
 }
 
 void ProfileWorker::SelectSession(const QString& session_id) {
+  StallMonitor::Activity activity(QStringLiteral("select session"));
   if (session_id.isEmpty()) {
     return;
   }
@@ -1347,6 +1353,7 @@ void ProfileWorker::SettleStop(const QString& session_id) {
 }
 
 void ProfileWorker::Refresh() {
+  StallMonitor::Activity activity(QStringLiteral("refresh"));
   if (shutting_down_ || http_ == nullptr) {
     return;
   }
@@ -1385,9 +1392,31 @@ void ProfileWorker::Refresh() {
 }
 
 void ProfileWorker::LoadCachedState() {
-  CachedSessionState cache;
-  if (!LoadSessionCache(name_, &cache)) {
-    return;
+  StallMonitor::Activity activity(QStringLiteral("load cached state"));
+  // Reading and parsing the workspace cache takes seconds on a profile with a
+  // long transcript, and it used to happen on this thread before the socket
+  // was even open: the chat sat blank while a file it was about to replace was
+  // parsed. The parse runs on the pool and lands here as a call.
+  auto cache = std::make_shared<CachedSessionState>();
+  const QString profile = name_;
+  RunBackgroundTask<bool>(
+      this,
+      [cache, profile]() { return LoadSessionCache(profile, cache.get()); },
+      [this, cache](bool loaded) {
+        if (loaded && !shutting_down_) {
+          ApplyCachedState(*cache);
+        }
+      });
+}
+
+void ProfileWorker::ApplyCachedState(CachedSessionState& cache) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The gateway may have answered while the file was being read; live state
+    // replaces the cache, never the other way round.
+    if (history_loaded_ || state_.connected || !state_.sessions.empty()) {
+      return;
+    }
   }
   if (cache.sessions.empty() && cache.messages.empty() &&
       cache.selected_session_id.isEmpty()) {
@@ -1428,7 +1457,8 @@ void ProfileWorker::LoadCachedState() {
 }
 
 void ProfileWorker::FlushSessionCache() {
-  CachedSessionState cache;
+  StallMonitor::Activity activity(QStringLiteral("flush session cache"));
+  auto cache = std::make_shared<CachedSessionState>();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!cache_dirty_) {
@@ -1439,36 +1469,49 @@ void ProfileWorker::FlushSessionCache() {
         state_.selected_session_id.isEmpty()) {
       return;
     }
-    cache.profile = name_;
-    cache.selected_session_id = state_.selected_session_id;
-    cache.sessions = state_.sessions;
-    cache.messages = state_.messages;
+    // One save at a time: two writers racing on the same file would leave the
+    // QSaveFile rotation to decide which snapshot survives.
+    if (cache_save_running_) {
+      cache_dirty_ = true;
+      return;
+    }
+    cache_save_running_ = true;
+    cache->profile = name_;
+    cache->selected_session_id = state_.selected_session_id;
+    cache->sessions = state_.sessions;
+    cache->messages = state_.messages;
   }
-  QString error;
-  if (!SaveSessionCache(cache, &error) && !shutting_down_) {
-    qWarning("profile %s: session cache: %s", qUtf8Printable(name_),
-             qUtf8Printable(error));
-  }
+  // The snapshot is copied under the lock and written on the pool: a
+  // transcript of a few thousand messages is a megabyte of JSON, and building
+  // and writing it here stalled the socket that was streaming the next one.
+  RunBackgroundTask<QString>(
+      this,
+      [cache]() {
+        QString error;
+        SaveSessionCache(*cache, &error);
+        return error;
+      },
+      [this](QString error) {
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          cache_save_running_ = false;
+        }
+        if (!error.isEmpty() && !shutting_down_) {
+          qWarning("profile %s: session cache: %s", qUtf8Printable(name_),
+                   qUtf8Printable(error));
+        }
+        if (cache_dirty_ && !shutting_down_) {
+          FlushSessionCache();
+        }
+      });
 }
 
-void ProfileWorker::FetchSessions(bool full) {
-  if (shutting_down_ || http_ == nullptr) {
-    return;
-  }
+namespace {
 
-  const bool hydrate_all = full || foreground_;
-  const int page_limit =
-      hydrate_all ? kSessionFetchLimit : kSessionFetchPageSize;
-  // The paged reads below spin a nested event loop, so a queued
-  // `SelectSession` can land while this list is loading. Remember which chat
-  // this fetch answered for so the apply block cannot overrule a newer pick.
-  QString selection_at_entry;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    selection_at_entry = state_.selected_session_id;
-  }
+// One session row as the list route projects it. Shared by the paged
+// session fetch, which parses every page the same way.
+std::vector<SessionSummary> ParseSessionRows(const QJsonArray& rows) {
 
-  const auto parse_rows = [](const QJsonArray& rows) {
     std::vector<SessionSummary> parsed;
     parsed.reserve(static_cast<std::size_t>(rows.size()));
     for (const QJsonValue& value : rows) {
@@ -1505,49 +1548,93 @@ void ProfileWorker::FetchSessions(bool full) {
       }
     }
     return parsed;
-  };
+}
 
+}  // namespace
+
+// State of one paged session-list read. The pages are chained through posted
+// calls, so nothing on this stack is still alive when the last one lands.
+struct ProfileWorker::SessionFetch {
   std::vector<SessionSummary> sessions;
-  // Pinned rows are back-filled outside the page window, so pages can repeat
-  // ids; dedupe while keeping the first (most relevant) occurrence.
   std::set<QString> seen_ids;
   int total = 0;
-  for (int offset = 0; offset < page_limit;
-       offset += kSessionFetchPageSize) {
-    QJsonDocument document;
-    QString error;
-    if (!http_->GetJson(
-            QStringLiteral(
-                "/api/sessions?limit=%1&offset=%2&order=recent"
-                "&exclude_sources=acp,cron,kanban,oneshot,subagent,tool")
-                .arg(kSessionFetchPageSize)
-                .arg(offset),
-            &document, &error)) {
-      if (offset == 0) {
-        PublishError(error);
-        return;
-      }
-      qWarning("profile %s: session page %d: %s", qUtf8Printable(name_), offset,
-               qUtf8Printable(error));
-      break;
-    }
+  int page_limit = 0;
+  QString selection_at_entry;
+};
 
-    const QJsonObject page = document.object();
-    if (offset == 0) {
-      total = page.value(QStringLiteral("total")).toInt();
-    }
-    const QJsonArray rows = page.value(QStringLiteral("sessions")).toArray();
-    for (SessionSummary& session : parse_rows(rows)) {
-      if (seen_ids.insert(session.id).second) {
-        sessions.push_back(std::move(session));
-      }
-    }
-    if (rows.isEmpty() || rows.size() < kSessionFetchPageSize ||
-        (total > 0 && static_cast<int>(sessions.size()) >= total)) {
-      break;
-    }
+void ProfileWorker::FetchSessions(bool full) {
+  StallMonitor::Activity activity(QStringLiteral("fetch sessions"));
+  if (shutting_down_ || http_ == nullptr) {
+    return;
   }
 
+  // The list is paged, and each page used to park this thread on a semaphore:
+  // the worker stopped reading its socket for the length of a `session.list`,
+  // which is most of a second on a busy gateway. Pages are chained through
+  // posted calls instead, so the thread keeps its loop while the list loads.
+  auto fetch = std::make_shared<SessionFetch>();
+  fetch->page_limit =
+      full || foreground_ ? kSessionFetchLimit : kSessionFetchPageSize;
+  // A queued `SelectSession` can land between two pages. Remember which chat
+  // this fetch answered for so the apply step cannot overrule a newer pick.
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fetch->selection_at_entry = state_.selected_session_id;
+  }
+  FetchSessionPage(fetch, 0);
+}
+
+void ProfileWorker::FetchSessionPage(const std::shared_ptr<SessionFetch>& fetch,
+                                     int offset) {
+  if (shutting_down_ || http_ == nullptr) {
+    return;
+  }
+  http_->GetJsonAsync(
+      QStringLiteral("/api/sessions?limit=%1&offset=%2&order=recent"
+                     "&exclude_sources=acp,cron,kanban,oneshot,subagent,tool")
+          .arg(kSessionFetchPageSize)
+          .arg(offset),
+      this, [this, fetch, offset](const GatewayHttp::Reply& reply) {
+        if (shutting_down_) {
+          return;
+        }
+        if (!reply.ok) {
+          if (offset == 0) {
+            PublishError(reply.error);
+            return;
+          }
+          qWarning("profile %s: session page %d: %s", qUtf8Printable(name_),
+                   offset, qUtf8Printable(reply.error));
+          ApplySessionFetch(fetch);
+          return;
+        }
+        const QJsonObject page = reply.document.object();
+        if (offset == 0) {
+          fetch->total = page.value(QStringLiteral("total")).toInt();
+        }
+        const QJsonArray rows =
+            page.value(QStringLiteral("sessions")).toArray();
+        for (SessionSummary& session : ParseSessionRows(rows)) {
+          if (fetch->seen_ids.insert(session.id).second) {
+            fetch->sessions.push_back(std::move(session));
+          }
+        }
+        const bool short_page = rows.size() < kSessionFetchPageSize;
+        const bool have_everything =
+            fetch->total > 0 &&
+            static_cast<int>(fetch->sessions.size()) >= fetch->total;
+        if (rows.isEmpty() || short_page || have_everything ||
+            offset + kSessionFetchPageSize >= fetch->page_limit) {
+          ApplySessionFetch(fetch);
+          return;
+        }
+        FetchSessionPage(fetch, offset + kSessionFetchPageSize);
+      });
+}
+
+void ProfileWorker::ApplySessionFetch(
+    const std::shared_ptr<SessionFetch>& fetch) {
+  std::vector<SessionSummary> sessions = std::move(fetch->sessions);
   QString fetch_session_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1607,7 +1694,7 @@ void ProfileWorker::FetchSessions(bool full) {
     // transcript fetch; falling back to the newest row here would replace the
     // chat the reader just chose with someone else's conversation.
     const bool selection_moved =
-        state_.selected_session_id != selection_at_entry;
+        state_.selected_session_id != fetch->selection_at_entry;
     // This list is paged and source-filtered, so a chat reading fine on screen
     // can be absent from it (a background/kanban session, an older chat past
     // the window, a row committed after the page was read). Keep the open chat
@@ -1691,24 +1778,38 @@ void ProfileWorker::FetchModelOptions(bool refresh) {
   if (shutting_down_ || http_ == nullptr) {
     return;
   }
-  QJsonDocument document;
-  QString error;
   QString path = QStringLiteral("/api/model/options?profile=%1")
                      .arg(QString::fromLatin1(QUrl::toPercentEncoding(name_)));
   if (refresh) {
     path += QStringLiteral("&refresh=true");
   }
-  if (!http_->GetJson(path, &document, &error)) {
-    qInfo("model options profile=%s failed: %s", qUtf8Printable(name_),
-          qUtf8Printable(error));
-    // The picker's Refresh button waits on the catalog serial, so a failed
-    // rebuild has to end the wait too -- otherwise it spins forever.
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++state_.model_catalog_serial;
-    state_.model_catalog_error = error;
-    PublishLocked();
-    return;
-  }
+  // The catalog route is one of the slow ones (it reaches every provider), so
+  // it is read off this thread: the worker keeps answering the chat while the
+  // picker's list loads.
+  const quint64 serial = ++model_fetch_serial_;
+  http_->GetJsonAsync(path, this,
+                     [this, serial](const GatewayHttp::Reply& reply) {
+                       if (shutting_down_ || serial != model_fetch_serial_) {
+                         return;
+                       }
+                       if (!reply.ok) {
+                         qInfo("model options profile=%s failed: %s",
+                               qUtf8Printable(name_),
+                               qUtf8Printable(reply.error));
+                         // The picker's Refresh button waits on the catalog
+                         // serial, so a failed rebuild has to end the wait too
+                         // -- otherwise it spins forever.
+                         std::lock_guard<std::mutex> lock(mutex_);
+                         ++state_.model_catalog_serial;
+                         state_.model_catalog_error = reply.error;
+                         PublishLocked();
+                         return;
+                       }
+                       ApplyModelOptions(reply.document);
+                     });
+}
+
+void ProfileWorker::ApplyModelOptions(const QJsonDocument& document) {
   const QJsonObject root = document.object();
   std::vector<ModelProvider> providers;
   for (const QJsonValue& value :
@@ -1858,37 +1959,59 @@ void ProfileWorker::SetReasoning(const QString& effort) {
 }
 
 void ProfileWorker::FetchSettings() {
+  StallMonitor::Activity activity(QStringLiteral("fetch settings"));
   settings_requested_ = true;
   if (http_ == nullptr) {
     return;
   }
 
-  QJsonDocument config_doc;
-  QString error;
+  // Two round trips, chained: the record first, the schema second. Neither
+  // parks this thread, so the settings page loads while the chat stays live.
+  const quint64 serial = ++settings_fetch_serial_;
   // include_defaults=false keeps the record to the user's explicit overrides,
   // which is what the desktop writes back as a sparse patch.
-  if (!http_->GetJson(QStringLiteral("/api/config?include_defaults=false"),
-                      &config_doc, &error)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state_.config_error = error;
-    PublishLocked();
-    return;
-  }
+  http_->GetJsonAsync(
+      QStringLiteral("/api/config?include_defaults=false"), this,
+      [this, serial](const GatewayHttp::Reply& reply) {
+        if (shutting_down_ || serial != settings_fetch_serial_) {
+          return;
+        }
+        if (!reply.ok) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          state_.config_error = reply.error;
+          PublishLocked();
+          return;
+        }
+        FetchConfigSchema(reply.document, serial);
+      });
+}
 
-  QJsonDocument schema_doc;
-  if (!http_->GetJson(QStringLiteral("/api/config/schema"), &schema_doc,
-                      &error)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state_.config = config_doc.object();
-    state_.config_error = error;
-    PublishLocked();
-    return;
-  }
+void ProfileWorker::FetchConfigSchema(const QJsonDocument& config_doc,
+                                      quint64 serial) {
+  http_->GetJsonAsync(
+      QStringLiteral("/api/config/schema"), this,
+      [this, config_doc, serial](const GatewayHttp::Reply& reply) {
+        if (shutting_down_ || serial != settings_fetch_serial_) {
+          return;
+        }
+        if (!reply.ok) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          state_.config = config_doc.object();
+          state_.config_error = reply.error;
+          PublishLocked();
+          return;
+        }
+        ApplySettings(config_doc, reply.document);
+      });
+}
 
+void ProfileWorker::ApplySettings(const QJsonDocument& config_doc,
+                                  const QJsonDocument& schema_doc) {
   const QJsonObject schema_root = schema_doc.object();
   std::lock_guard<std::mutex> lock(mutex_);
   state_.config = config_doc.object();
-  state_.config_schema = schema_root.value(QStringLiteral("fields")).toObject();
+  state_.config_schema =
+      schema_root.value(QStringLiteral("fields")).toObject();
   state_.config_category_order =
       schema_root.value(QStringLiteral("category_order")).toArray();
   state_.config_loaded = true;
@@ -2059,15 +2182,31 @@ void ProfileWorker::FetchPage(const QString& page) {
             QStringLiteral("&profile=%1")
                 .arg(QString::fromLatin1(QUrl::toPercentEncoding(name_)));
       }
-      QJsonDocument document;
-      QString source_error;
-      if (http_->GetJson(source_path, &document, &source_error)) {
-        data.insert(QStringLiteral("config"),
-                    document.isObject() ? QJsonValue(document.object())
-                                        : QJsonValue(QJsonObject()));
-      } else {
-        error = source_error;
-      }
+      http_->GetJsonAsync(
+          source_path, this,
+          [this, page, fetch_serial, data, error](
+              const GatewayHttp::Reply& reply) {
+            if (shutting_down_) {
+              return;
+            }
+            QJsonObject merged = data;
+            QString merged_error = error;
+            if (reply.ok) {
+              merged.insert(
+                  QStringLiteral("config"),
+                  reply.document.isObject()
+                      ? QJsonValue(reply.document.object())
+                      : QJsonValue(QJsonObject()));
+            } else {
+              merged_error = reply.error;
+            }
+            CommitPageFetch(page, fetch_serial, merged, merged_error, true);
+            qInfo("settings page profile=%s page=%s sources=%lld error=%s",
+                  qUtf8Printable(name_), qUtf8Printable(page),
+                  static_cast<qint64>(merged.size()),
+                  qUtf8Printable(merged_error));
+          });
+      return;
     }
     CommitPageFetch(page, fetch_serial, data, error, true);
     qInfo("settings page profile=%s page=%s sources=%lld error=%s",
@@ -2107,19 +2246,22 @@ void ProfileWorker::FetchPage(const QString& page) {
     return;
   }
 
-  // The batch reports from inside GetJsonBatch's event loop, so the merged
-  // result outlives this frame.
+  // The batch reports from posted calls, so the merged result outlives this
+  // frame. The worker keeps its own loop while the answers are outstanding
+  // instead of parking in a nested one.
   auto data = std::make_shared<QJsonObject>();
   auto error = std::make_shared<QString>();
   auto remaining = std::make_shared<int>(static_cast<int>(paths.size()));
-  http_->GetJsonBatch(
-      paths,
-      [this, page, fetch_serial, keys, data, error,
-       remaining](int index, bool ok, const QJsonDocument& document,
-                  const QString& source_error) {
+  http_->GetJsonBatchAsync(
+      paths, this,
+      [this, page, fetch_serial, keys, data, error, remaining](
+          int index, const GatewayHttp::Reply& reply) {
         if (shutting_down_) {
           return;
         }
+        const bool ok = reply.ok;
+        const QJsonDocument& document = reply.document;
+        const QString& source_error = reply.error;
         if (ok) {
           data->insert(keys.at(index),
                        document.isObject() ? QJsonValue(document.object())
@@ -2149,7 +2291,7 @@ void ProfileWorker::FetchPage(const QString& page) {
               qUtf8Printable(name_), qUtf8Printable(page),
               static_cast<qint64>(data->size()), qUtf8Printable(*error));
       },
-      timeout_ms);
+      /*authenticate=*/true, timeout_ms);
 }
 
 void ProfileWorker::FetchCronRuns(const QString& page, int fetch_serial,
@@ -2181,14 +2323,15 @@ void ProfileWorker::FetchCronRuns(const QString& page, int fetch_serial,
   }
   auto runs = std::make_shared<QJsonObject>();
   auto remaining = std::make_shared<int>(static_cast<int>(paths.size()));
-  http_->GetJsonBatch(
-      paths,
-      [this, page, fetch_serial, base, ids, runs,
-       remaining](int index, bool ok, const QJsonDocument& document,
-                  const QString&) {
+  http_->GetJsonBatchAsync(
+      paths, this,
+      [this, page, fetch_serial, base, ids, runs, remaining](
+          int index, const GatewayHttp::Reply& reply) {
         if (shutting_down_) {
           return;
         }
+        const bool ok = reply.ok;
+        const QJsonDocument& document = reply.document;
         if (ok) {
           const QJsonValue rows =
               document.isObject()
@@ -3471,21 +3614,45 @@ void ProfileWorker::PageAction(const QString& page, const QString& method,
         qUtf8Printable(method), qUtf8Printable(path));
 }
 
+// State of one composer-history walk: a chain of pages, read only to fill
+// Up-arrow recall, so it runs behind the visible transcript and never blocks
+// the worker waiting for its own answers.
+struct ProfileWorker::ComposerHistoryWalk {
+  QString session_id;
+  quint64 serial = 0;
+  int offset = 0;
+  bool failed = false;
+  std::vector<std::pair<qint64, QString>> rows;
+};
+
 void ProfileWorker::FetchMessages(const QString& session_id) {
   if (shutting_down_ || http_ == nullptr || session_id.isEmpty()) {
     return;
   }
-  QJsonDocument document;
-  QString error;
-  if (!http_->GetJson(
-          QStringLiteral("/api/sessions/%1/messages?limit=%2&order=latest")
-              .arg(session_id)
-              .arg(kMessageFetchLimit),
-          &document, &error)) {
-    PublishError(error);
-    return;
-  }
+  StallMonitor::Activity activity(QStringLiteral("fetch messages"));
+  // The transcript page is read off this thread. A queued `SelectSession` can
+  // land while it is in flight, so the answer is applied under a serial and
+  // only if it still answers for the selected chat.
+  const quint64 serial = ++messages_fetch_serial_;
+  http_->GetJsonAsync(
+      QStringLiteral("/api/sessions/%1/messages?limit=%2&order=latest")
+          .arg(session_id)
+          .arg(kMessageFetchLimit),
+      this, [this, session_id, serial](const GatewayHttp::Reply& reply) {
+        if (shutting_down_ || serial != messages_fetch_serial_) {
+          return;
+        }
+        if (!reply.ok) {
+          PublishError(reply.error);
+          return;
+        }
+        ApplyMessagePage(session_id, reply.document, serial);
+      });
+}
 
+void ProfileWorker::ApplyMessagePage(const QString& session_id,
+                                     const QJsonDocument& document,
+                                     quint64 serial) {
   const QJsonArray rows =
       document.object().value(QStringLiteral("messages")).toArray();
   std::vector<ChatMessage> messages;
@@ -3686,65 +3853,94 @@ void ProfileWorker::FetchMessages(const QString& session_id) {
 
   if (!history_fetched) {
     // The newest page is full, so the lineage may continue in older pages.
-    // This result is only needed for Up-arrow recall, never for the visible
-    // transcript, so it must not hold up the publish above.
-    std::vector<std::pair<qint64, QString>> history_rows;
-    bool history_failed = false;
-    for (int offset = 0; offset < kComposerHistoryFetchLimit;
-         offset += kMessageFetchLimit) {
-      QJsonDocument history_document;
-      QString history_error;
-      if (!http_->GetJson(
-              QStringLiteral(
-                  "/api/sessions/%1/messages?limit=%2&offset=%3&order=latest"
-                  "&include_compacted=true")
-                  .arg(session_id)
-                  .arg(kMessageFetchLimit)
-                  .arg(offset),
-              &history_document, &history_error)) {
-        history_failed = true;
-        break;
-      }
-      const QJsonArray history_messages =
-          history_document.object().value(QStringLiteral("messages")).toArray();
-      for (const QJsonValue& value : history_messages) {
-        const QJsonObject row = value.toObject();
-        const QString role = row.value(QStringLiteral("role")).toString();
-        const QString content = row.value(QStringLiteral("content")).toString();
-        if (role == QStringLiteral("user") && !content.trimmed().isEmpty()) {
-          history_rows.emplace_back(
-              static_cast<qint64>(row.value(QStringLiteral("id")).toDouble()),
-              VisibleUserPromptText(content));
+    // Only Up-arrow recall needs it, so it is read as a chain of background
+    // pages rather than twenty blocking round trips on this thread.
+    StartComposerHistory(session_id, serial);
+  }
+}
+
+void ProfileWorker::StartComposerHistory(const QString& session_id,
+                                         quint64 serial) {
+  auto walk = std::make_shared<ComposerHistoryWalk>();
+  walk->session_id = session_id;
+  walk->serial = serial;
+  FetchComposerHistoryPage(walk);
+}
+
+void ProfileWorker::FetchComposerHistoryPage(
+    const std::shared_ptr<ComposerHistoryWalk>& walk) {
+  if (shutting_down_ || http_ == nullptr) {
+    return;
+  }
+  const int offset = walk->offset;
+  http_->GetJsonAsync(
+      QStringLiteral(
+          "/api/sessions/%1/messages?limit=%2&offset=%3&order=latest"
+          "&include_compacted=true")
+          .arg(walk->session_id)
+          .arg(kMessageFetchLimit)
+          .arg(offset),
+      this, [this, walk, offset](const GatewayHttp::Reply& reply) {
+        if (shutting_down_ || walk->serial != messages_fetch_serial_) {
+          return;
         }
-      }
-      if (history_messages.size() < kMessageFetchLimit) {
-        break;
-      }
-    }
-    if (!history_rows.empty()) {
-      std::sort(history_rows.begin(), history_rows.end(),
-                [](const auto& left, const auto& right) {
-                  return left.first < right.first;
-                });
-      for (auto it = history_rows.rbegin(); it != history_rows.rend(); ++it) {
-        if (it->second.trimmed().isEmpty()) {
-          continue;
+        if (!reply.ok) {
+          walk->failed = true;
+          FinishComposerHistory(walk);
+          return;
         }
-        composer_history.append(it->second);
-      }
-      // A failed HTTP page should be retried on the next refresh. A lineage
-      // that merely hit the safety cap is still worth caching so every refresh
-      // does not repeat the full walk.
-      if (!history_failed) {
-        composer_history_cache_.insert(session_id, composer_history);
-      }
-      history_fetched = true;
+        const QJsonArray history_messages =
+            reply.document.object().value(QStringLiteral("messages")).toArray();
+        for (const QJsonValue& value : history_messages) {
+          const QJsonObject row = value.toObject();
+          const QString role = row.value(QStringLiteral("role")).toString();
+          const QString content =
+              row.value(QStringLiteral("content")).toString();
+          if (role == QStringLiteral("user") && !content.trimmed().isEmpty()) {
+            walk->rows.emplace_back(
+                static_cast<qint64>(row.value(QStringLiteral("id")).toDouble()),
+                VisibleUserPromptText(content));
+          }
+        }
+        walk->offset = offset + kMessageFetchLimit;
+        if (history_messages.size() < kMessageFetchLimit ||
+            walk->offset >= kComposerHistoryFetchLimit) {
+          FinishComposerHistory(walk);
+          return;
+        }
+        FetchComposerHistoryPage(walk);
+      });
+}
+
+void ProfileWorker::FinishComposerHistory(
+    const std::shared_ptr<ComposerHistoryWalk>& walk) {
+  if (walk->rows.empty()) {
+    return;
+  }
+  std::sort(walk->rows.begin(), walk->rows.end(),
+            [](const auto& left, const auto& right) {
+              return left.first < right.first;
+            });
+  QStringList composer_history;
+  for (auto it = walk->rows.rbegin(); it != walk->rows.rend(); ++it) {
+    if (it->second.trimmed().isEmpty()) {
+      continue;
     }
-    if (history_fetched) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      state_.composer_history = std::move(composer_history);
-      PublishLocked();
+    composer_history.append(it->second);
+  }
+  // A failed HTTP page should be retried on the next refresh. A lineage that
+  // merely hit the safety cap is still worth caching so every refresh does not
+  // repeat the full walk.
+  if (!walk->failed) {
+    composer_history_cache_.insert(walk->session_id, composer_history);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_.selected_session_id != walk->session_id) {
+      return;
     }
+    state_.composer_history = std::move(composer_history);
+    PublishLocked();
   }
 }
 
@@ -5767,6 +5963,7 @@ void ProfileWorker::RespondRequest(const QString& request_id,
 }
 
 void ProfileWorker::PublishLocked() {
+  StallMonitor::Activity activity(QStringLiteral("publish snapshot"));
   ++state_.revision;
   published_ = std::make_shared<ProfileSnapshot>(state_);
   last_publish_ms_ = QDateTime::currentMSecsSinceEpoch();

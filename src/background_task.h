@@ -30,6 +30,28 @@ using BackgroundDone = std::function<void(const BackgroundResult&)>;
 void RunBackground(QObject* context, std::function<BackgroundResult()> work,
                    BackgroundDone done);
 
+// The same contract for work whose answer is not a JSON object: a cache file
+// load, for instance, hands back a struct. `done` runs on the thread that owns
+// `context`, and is dropped entirely if that thread tears the context down
+// first, which is what a closing window and a retiring worker both want.
+template <typename T>
+void RunBackgroundTask(QObject* context, std::function<T()> work,
+                       std::function<void(T)> done) {
+  if (context == nullptr || !work) {
+    return;
+  }
+  auto* watcher = new QFutureWatcher<T>(context);
+  QObject::connect(watcher, &QFutureWatcher<T>::finished, context,
+                   [watcher, done = std::move(done)]() mutable {
+                     T result = watcher->result();
+                     watcher->deleteLater();
+                     if (done) {
+                       done(std::move(result));
+                     }
+                   });
+  watcher->setFuture(QtConcurrent::run(std::move(work)));
+}
+
 }  // namespace hermes::ui
 
 #endif  // HERMES_UI_BACKGROUND_TASK_H_

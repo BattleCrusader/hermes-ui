@@ -87,6 +87,7 @@
 #include "src/settings_view.h"
 #include "src/sidebar.h"
 #include "src/slash_commands.h"
+#include "src/stall_monitor.h"
 #include "src/status_bar.h"
 #include "src/title_bar.h"
 #include "src/turn_outcome.h"
@@ -198,9 +199,18 @@ MainWindow::MainWindow(ThemeMode mode, bool enable_streaming, QWidget* parent)
   setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
   setMinimumSize(980, 640);
   resize(1280, 820);
-  BuildUi();
-  ApplyAppearancePreferences();
-  supervisor_.Start();
+  {
+    StallMonitor::Activity activity(QStringLiteral("build ui widgets"));
+    BuildUi();
+  }
+  {
+    StallMonitor::Activity activity(QStringLiteral("apply appearance"));
+    ApplyAppearancePreferences();
+  }
+  {
+    StallMonitor::Activity activity(QStringLiteral("start profiles"));
+    supervisor_.Start();
+  }
   supervisor_.SetSlashPrefillHandler(
       [this](const QString& profile, const QString& session_id,
              const QString& text, const QString& notice) {
@@ -386,7 +396,7 @@ void MainWindow::BuildUi() {
   chat_layout->setContentsMargins(0, 0, 0, 0);
   chat_layout->setSpacing(0);
 
-  session_search_ = new SessionSearchBar(theme_, chat_column);
+    session_search_ = new SessionSearchBar(theme_, chat_column);
   session_search_->on_session_open = [this](const QString& session_id) {
     supervisor_.SelectSession(supervisor_.active_index(), session_id);
     ClearPinnedContext();
@@ -415,7 +425,7 @@ void MainWindow::BuildUi() {
   });
   chat_layout->addWidget(session_search_);
 
-  chat_view_ = new ChatView(theme_, chat_column);
+    chat_view_ = new ChatView(theme_, chat_column);
   chat_view_->SetEditMessageHandler(
       [this](const ChatMessage& message, const QString& text) {
         EditMessage(message, text);
@@ -454,7 +464,7 @@ void MainWindow::BuildUi() {
 
   // Workspace pages share the chat column: the desktop mounts them inside the
   // workspace pane, so the sidebar and title bar stay put while one is open.
-  pages_view_ = new PagesView(theme_, chat_column);
+    pages_view_ = new PagesView(theme_, chat_column);
   pages_view_->hide();
   chat_layout->addWidget(pages_view_, 1);
 
@@ -468,7 +478,7 @@ void MainWindow::BuildUi() {
   auto* composer_layout = new QHBoxLayout(composer_host);
   composer_layout->setContentsMargins(24, 0, 24, 12);
   composer_layout->setSpacing(0);
-  composer_ = new Composer(theme_, composer_host);
+    composer_ = new Composer(theme_, composer_host);
   composer_->SetHiddenModels(
       ParseHiddenModels(NativePref(QStringLiteral("native.model_visibility"))));
   composer_->setMaximumWidth(780);
@@ -497,7 +507,7 @@ void MainWindow::BuildUi() {
                    });
   chat_layout->addWidget(composer_host);
 
-  right_rail_ = new RightRail(theme_, body_splitter_);
+    right_rail_ = new RightRail(theme_, body_splitter_);
   right_rail_->SetCollapsed(right_rail_collapsed_);
   right_rail_->on_collapsed_changed = [this](bool collapsed) {
     right_rail_collapsed_ = collapsed;
@@ -637,7 +647,7 @@ void MainWindow::BuildUi() {
                                            : message));
           });
 #endif
-  status_bar_ = new StatusBar(theme_, this);
+    status_bar_ = new StatusBar(theme_, this);
   connect(status_bar_, &StatusBar::QueuedReviewRequested, this,
           [this]() { ShowQueuedPromptsDialog(); });
   root->addWidget(status_bar_);
@@ -702,7 +712,7 @@ void MainWindow::BuildUi() {
                    QKeySequence(QStringLiteral("Ctrl+Shift+D")),
                    [this]() { ShowBrowserAutomation(); });
 
-  settings_view_ = new SettingsView(theme_, this);
+    settings_view_ = new SettingsView(theme_, this);
   settings_view_->hide();
   settings_view_->on_save = [this](const QJsonObject& patch) {
     supervisor_.SaveConfig(supervisor_.active_index(), patch);
@@ -3936,17 +3946,27 @@ void MainWindow::ActivateProfileByName(const QString& name) {
 }
 
 void MainWindow::Refresh() {
+  StallMonitor::Activity activity(QStringLiteral("main window refresh"));
   if (demo_mode_) {
     return;
   }
   // Completion notifications must fire for every profile, not only the one
   // currently on screen. The 60 ms poll is cheap: it reads shared snapshots.
-  CheckProfileCompletions();
+  {
+    StallMonitor::Activity completions(
+        QStringLiteral("refresh: profile completions"));
+    CheckProfileCompletions();
+  }
   const auto snapshot = supervisor_.ActiveSnapshot();
   if (snapshot && snapshot->revision != last_revision_) {
+    StallMonitor::Activity chat(QStringLiteral("refresh: chat view"));
     chat_view_->SetSnapshot(snapshot);
+    chat.End();
+    StallMonitor::Activity tree(QStringLiteral("refresh: sidebar tree"));
     sidebar_->SetSnapshot(*snapshot);
     RefreshSidebarProjectRows();
+    tree.End();
+    StallMonitor::Activity middle(QStringLiteral("refresh: view updates"));
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
                                snapshot->model,
                                snapshot->model_catalog_serial,
@@ -3991,10 +4011,15 @@ void MainWindow::Refresh() {
     }
     title_bar_->SetTitle(title);
     last_revision_ = snapshot->revision;
+    middle.End();
     UpdateStatus();
   }
+  StallMonitor::Activity chips(QStringLiteral("refresh: sidebar chips"));
   UpdateSidebarChips();
+  chips.End();
+  StallMonitor::Activity projects(QStringLiteral("refresh: projects"));
   RefreshProjects();
+  projects.End();
 }
 
 void MainWindow::RefreshProfileRoster() {

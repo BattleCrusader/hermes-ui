@@ -111,6 +111,7 @@ class GatewaySocket : public QObject {
  private:
   int Request(const QString& method, const QJsonObject& params);
   void ScheduleReconnect();
+  void OpenSocket(const QString& ticket);
   void HandleEventParams(const QJsonObject& params);
   void RequestReplay(const QString& session_id);
 
@@ -126,6 +127,9 @@ class GatewaySocket : public QObject {
   int next_id_ = 1;
   int reconnect_attempt_ = 0;
   bool shutting_down_ = false;
+  // Set while a ticket is being minted off this thread, so a second Connect
+  // does not start a competing handshake.
+  bool connecting_ = false;
   bool server_requests_ = true;
 };
 

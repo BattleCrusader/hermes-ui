@@ -17,6 +17,7 @@
 #include <optional>
 #include <utility>
 
+#include "src/background_task.h"
 #include "src/gateway_http.h"
 #include "src/interrupt_relay.h"
 #include "src/profile_worker.h"
@@ -71,9 +72,12 @@ QColor ProfileColorFor(const QString& name) {
 }  // namespace
 
 Supervisor::Supervisor(bool enable_streaming)
-    : enable_streaming_(enable_streaming) {}
+    : enable_streaming_(enable_streaming), task_context_(new QObject()) {}
 
-Supervisor::~Supervisor() { Stop(); }
+Supervisor::~Supervisor() {
+  Stop();
+  delete task_context_;
+}
 
 Supervisor::RequestScope Supervisor::CaptureRequestScope() const {
   const QString profile = active_index_ >= 0 && active_index_ < profile_count()
@@ -117,6 +121,8 @@ void Supervisor::StartWorker(Entry* entry) {
     return;
   }
   entry->thread = new QThread();
+  entry->thread->setObjectName(
+      QStringLiteral("hermes-worker-%1").arg(entry->name));
   entry->worker->moveToThread(entry->thread);
   QObject::connect(entry->thread, &QThread::finished, entry->worker,
                    &QObject::deleteLater);
@@ -254,6 +260,8 @@ bool Supervisor::StartRelay(Entry* entry) {
     return false;
   }
   entry->relay_thread = new QThread();
+  entry->relay_thread->setObjectName(
+      QStringLiteral("hermes-relay-%1").arg(entry->name));
   entry->relay = new InterruptRelay(HermesHome(), entry->name, endpoint_);
   entry->relay->moveToThread(entry->relay_thread);
   // The relay is the only part of a Stop that actually talks to the gateway;
@@ -508,7 +516,13 @@ void Supervisor::LoadProfiles() {
   // the control socket), and freezing the roster on the `default` fallback
   // made every subsequently served profile permanently invisible.
   QStringList names = ServedProfileNames(endpoint_.served_profiles);
-  if (endpoint_.valid()) {
+  if (endpoint_.valid() && !names.isEmpty()) {
+    // The handshake already named the roster, so nothing here has to wait for
+    // `/api/status`: it only carries the version the workers are labelled
+    // with, and it can take most of a second at launch. Read it on the pool
+    // and label the workers when the answer lands.
+    FetchGatewayVersionAsync();
+  } else if (endpoint_.valid()) {
     GatewayHttp status_http(HermesHome(), QStringLiteral("default"), endpoint_);
     QJsonDocument status;
     QString status_error;
@@ -553,6 +567,36 @@ void Supervisor::LoadProfiles() {
                                      gateway_version_, enable_streaming_);
     entries_.push_back(std::move(entry));
   }
+}
+
+void Supervisor::FetchGatewayVersionAsync() {
+  const GatewayEndpoint endpoint = endpoint_;
+  RunBackground(
+      task_context_,
+      [endpoint]() {
+        BackgroundResult result;
+        GatewayHttp status_http(HermesHome(), QStringLiteral("default"),
+                                endpoint);
+        QJsonDocument status;
+        QString error;
+        if (!status_http.GetJson(QStringLiteral("/api/status"), &status,
+                                 &error, false)) {
+          result.error = error;
+          return result;
+        }
+        result.data = status.object();
+        return result;
+      },
+      [this](const BackgroundResult& result) {
+        if (!result.ok()) {
+          if (error_.isEmpty()) {
+            error_ = result.error;
+          }
+          return;
+        }
+        gateway_version_ = result.data.value(QStringLiteral("version"))
+                               .toString(QStringLiteral("unknown"));
+      });
 }
 
 bool Supervisor::RefreshProfileRoster(const GatewayEndpoint& endpoint) {

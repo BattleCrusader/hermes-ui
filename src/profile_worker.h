@@ -26,6 +26,8 @@ class QTimer;
 
 namespace hermes::ui {
 
+struct CachedSessionState;
+
 class GatewayHttp;
 class GatewaySocket;
 
@@ -120,6 +122,9 @@ class ProfileWorker : public QObject {
   void RefreshModelOptions();
   void SetReasoning(const QString& effort);
   void FetchSettings();
+  void FetchConfigSchema(const QJsonDocument& config_doc, quint64 serial);
+  void ApplySettings(const QJsonDocument& config_doc,
+                     const QJsonDocument& schema_doc);
   void SaveConfig(const QJsonObject& patch);
   // Settings data pages. The worker owns the route table so the view only
   // names a page ("providers", "cron", ...) and a source key.
@@ -244,9 +249,21 @@ class ProfileWorker : public QObject {
   // four idle workers.
   void FetchSessions(bool full = false);
   void LoadCachedState();
+  void ApplyCachedState(CachedSessionState& cache);
+  struct SessionFetch;
+  void FetchSessionPage(const std::shared_ptr<SessionFetch>& fetch, int offset);
+  void ApplySessionFetch(const std::shared_ptr<SessionFetch>& fetch);
   void FlushSessionCache();
   void FetchMessages(const QString& session_id);
+  struct ComposerHistoryWalk;
+  void ApplyMessagePage(const QString& session_id,
+                        const QJsonDocument& document, quint64 serial);
+  void StartComposerHistory(const QString& session_id, quint64 serial);
+  void FetchComposerHistoryPage(
+      const std::shared_ptr<ComposerHistoryWalk>& walk);
+  void FinishComposerHistory(const std::shared_ptr<ComposerHistoryWalk>& walk);
   void FetchModelOptions(bool refresh = false);
+  void ApplyModelOptions(const QJsonDocument& document);
   void OnSocketConnected(const QString& subprotocol);
   void OnSocketDisconnected();
   void OnSocketEvent(const QString& type, const QString& session_id,
@@ -455,6 +472,16 @@ class ProfileWorker : public QObject {
   // include_compacted messages once per worker lifetime.
   QHash<QString, QStringList> composer_history_cache_;
   bool cache_dirty_ = false;
+  // Guarded by mutex_. A save runs on the pool; the flag keeps a second one
+  // from racing it on the same file.
+  bool cache_save_running_ = false;
+  // Newest `/api/model/options` read; an older answer is dropped.
+  quint64 model_fetch_serial_ = 0;
+  // Newest settings read; an older answer is dropped.
+  quint64 settings_fetch_serial_ = 0;
+  // Newest transcript read; an older answer is dropped so two in-flight pages
+  // cannot interleave.
+  quint64 messages_fetch_serial_ = 0;
   bool pending_new_session_ = false;
   QString pending_new_session_cwd_;
   QString pending_new_session_project_id_;

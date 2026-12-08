@@ -2,6 +2,8 @@
 
 #include "src/gateway_http.h"
 
+#include "src/stall_monitor.h"
+
 #include "src/client_identity.h"
 
 #include <QCoreApplication>
@@ -55,6 +57,22 @@ struct GatewayHttp::Job {
   std::function<void(const Result&)> deliver;
 };
 
+// What the transport thread owes one request. A `scoped_path` is resolved
+// there, ticket and all, so a caller that cannot afford to block never mints.
+struct GatewayHttp::Request {
+  QByteArray method;
+  QUrl url;
+  QString ticket;
+  // Non-empty: build the url from this route and mint the ticket on the
+  // transport thread, overriding `url`/`ticket`.
+  QString scoped_path;
+  bool authenticate = true;
+  QByteArray body;
+  QByteArray content_type;
+  bool parse_json = true;
+  int transfer_timeout_ms = 0;
+};
+
 // The manager's own thread. Everything the reply needs (socket notifiers,
 // timers, the reply's own event loop work) happens here, so the caller can
 // park without pumping events of its own.
@@ -69,6 +87,16 @@ GatewayHttp::GatewayHttp(QString home, QString profile_name,
     : home_(std::move(home)),
       profile_name_(std::move(profile_name)),
       endpoint_(std::move(endpoint)) {}
+
+GatewayEndpoint GatewayHttp::EndpointSnapshot() {
+  std::lock_guard<std::mutex> lock(endpoint_mutex_);
+  return endpoint_;
+}
+
+void GatewayHttp::SetEndpoint(const GatewayEndpoint& endpoint) {
+  std::lock_guard<std::mutex> lock(endpoint_mutex_);
+  endpoint_ = endpoint;
+}
 
 bool GatewayHttp::PumpEventsOnThisThread() {
   const QCoreApplication* app = QCoreApplication::instance();
@@ -107,26 +135,33 @@ void GatewayHttp::EnsureTransport() {
   transport->thread->start();
   Transport* raw = transport.get();
   QMetaObject::invokeMethod(
-      raw->context, [raw]() { raw->manager = new QNetworkAccessManager(); },
+      raw->context,
+      [raw]() {
+        raw->manager = new QNetworkAccessManager();
+        StallMonitor::Install(QStringLiteral("http"));
+      },
       Qt::BlockingQueuedConnection);
   transport_ = std::move(transport);
 }
 
 bool GatewayHttp::MintTicket(QString* ticket, QString* error) {
+  GatewayEndpoint endpoint = EndpointSnapshot();
   QString ticket_error;
-  if (RequestTicket(home_, profile_name_, endpoint_,
+  if (RequestTicket(home_, profile_name_, endpoint,
                     QStringLiteral("native-http"), ticket, &ticket_error)) {
     return true;
   }
-  if (!endpoint_.valid() || IsStaleEndpointError(ticket_error)) {
+  if (!endpoint.valid() || IsStaleEndpointError(ticket_error)) {
+    GatewayEndpoint discovered;
     QString discover_error;
-    if (!DiscoverEndpoint(&endpoint_, &discover_error)) {
+    if (!DiscoverEndpoint(&discovered, &discover_error)) {
       if (error != nullptr) {
         *error = ticket_error + QStringLiteral("; ") + discover_error;
       }
       return false;
     }
-    if (!RequestTicket(home_, profile_name_, endpoint_,
+    SetEndpoint(discovered);
+    if (!RequestTicket(home_, profile_name_, discovered,
                        QStringLiteral("native-http"), ticket, &ticket_error)) {
       if (error != nullptr) {
         *error = ticket_error;
@@ -142,6 +177,9 @@ bool GatewayHttp::MintTicket(QString* ticket, QString* error) {
 }
 
 void GatewayHttp::Abort() {
+  // Anything already on its way back is stale from here on: the caller is
+  // tearing down the state its answer would have updated.
+  abort_epoch_->fetch_add(1);
   // abort() can deliver finished() synchronously, and those handlers drop the
   // reply from active_replies_, so walk a copy rather than the vector they
   // edit. A worker's requests live on the transport thread and are cancelled
@@ -234,9 +272,7 @@ void GatewayHttp::CancelJob(const std::shared_ptr<Job>& job) {
 }
 
 std::shared_ptr<GatewayHttp::Job> GatewayHttp::StartOffThread(
-    const QByteArray& method, const QUrl& url, const QString& ticket,
-    const QByteArray& body, const QByteArray& content_type, bool parse_json,
-    std::function<void(const Result&)> deliver) {
+    const Request& request, std::function<void(const Result&)> deliver) {
   EnsureTransport();
   auto job = std::make_shared<Job>();
   job->deliver = std::move(deliver);
@@ -248,8 +284,7 @@ std::shared_ptr<GatewayHttp::Job> GatewayHttp::StartOffThread(
   QObject* context = transport_->context;
   QMetaObject::invokeMethod(
       context,
-      [this, job, manager, method, url, ticket, body, content_type,
-       parse_json]() {
+      [this, job, manager, request]() {
         bool cancelled = false;
         {
           std::lock_guard<std::mutex> lock(job->mutex);
@@ -261,16 +296,35 @@ std::shared_ptr<GatewayHttp::Job> GatewayHttp::StartOffThread(
           FinishJob(job, result);
           return;
         }
-        QNetworkReply* reply = Send(
-            manager, method, BuildRequest(url, ticket, body, content_type),
-            body);
+        // Resolving the route here is what keeps a caller that cannot block
+        // from blocking: the ticket is a control-socket round trip, and this
+        // thread has nothing else to do with its wait.
+        QUrl url = request.url;
+        QString ticket = request.ticket;
+        if (!request.scoped_path.isEmpty()) {
+          QString ticket_error;
+          if (request.authenticate &&
+              !MintTicket(&ticket, &ticket_error)) {
+            Result result;
+            result.error = ticket_error;
+            FinishJob(job, result);
+            return;
+          }
+          url = ScopedUrl(EndpointSnapshot(), profile_name_,
+                          request.scoped_path);
+        }
+        QNetworkReply* reply =
+            Send(manager, request.method,
+                 BuildRequest(url, ticket, request.body, request.content_type,
+                              request.transfer_timeout_ms),
+                 request.body);
         {
           std::lock_guard<std::mutex> lock(job->mutex);
           job->reply = reply;
         }
         QObject::connect(
             reply, &QNetworkReply::finished, reply,
-            [this, job, reply, parse_json]() {
+            [this, job, reply, parse_json = request.parse_json]() {
               FinishJob(job, ReadReply(reply, parse_json));
             });
       },
@@ -305,8 +359,14 @@ GatewayHttp::Result GatewayHttp::AwaitJob(const std::shared_ptr<Job>& job,
 QNetworkRequest GatewayHttp::BuildRequest(const QUrl& url,
                                           const QString& ticket,
                                           const QByteArray& body,
-                                          const QByteArray& content_type) {
+                                          const QByteArray& content_type,
+                                          int transfer_timeout_ms) {
   QNetworkRequest request(url);
+  // A caller that does not wait cannot time out on its own, so the transport
+  // ends the transfer instead of leaving the reply open forever.
+  if (transfer_timeout_ms > 0) {
+    request.setTransferTimeout(transfer_timeout_ms);
+  }
   request.setRawHeader("Accept", "application/json");
   // Names the client and the exact build behind every request, so the gateway's
   // logs can tell one native build from another.
@@ -343,11 +403,20 @@ GatewayHttp::Result GatewayHttp::Perform(const QByteArray& method,
                                          const QByteArray& body,
                                          const QByteArray& content_type,
                                          bool parse_json, int timeout_ms) {
+  // Naming the request here covers every caller on every thread, so a stall
+  // report points at the route that took the thread out of its loop.
+  StallMonitor::Activity activity(
+      QStringLiteral("%1 %2").arg(QString::fromLatin1(method), url.path()));
   const int timeout = timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs;
   if (!PumpEventsOnThisThread()) {
-    return AwaitJob(StartOffThread(method, url, ticket, body, content_type,
-                                   parse_json, nullptr),
-                    timeout);
+    Request request;
+    request.method = method;
+    request.url = url;
+    request.ticket = ticket;
+    request.body = body;
+    request.content_type = content_type;
+    request.parse_json = parse_json;
+    return AwaitJob(StartOffThread(request, nullptr), timeout);
   }
 
   Result result;
@@ -387,6 +456,8 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
   if (paths.isEmpty() || !on_result) {
     return;
   }
+  StallMonitor::Activity activity(
+      QStringLiteral("batch of %1 (%2)").arg(paths.size()).arg(paths.value(0)));
   if (!PumpEventsOnThisThread()) {
     GetJsonBatchOffThread(paths, on_result, timeout_ms);
     return;
@@ -421,7 +492,7 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
       return;
     }
     QNetworkRequest request(
-        ScopedUrl(endpoint_, profile_name_, paths.at(index)));
+        ScopedUrl(EndpointSnapshot(), profile_name_, paths.at(index)));
     request.setRawHeader("Accept", "application/json");
     request.setRawHeader("X-Hermes-Gateway-Ticket", ticket.toUtf8());
     QNetworkReply* reply = manager_->get(request);
@@ -507,6 +578,8 @@ void GatewayHttp::GetJsonBatch(const QStringList& paths,
 void GatewayHttp::GetJsonBatchOffThread(const QStringList& paths,
                                         const GetJsonCallback& on_result,
                                         int timeout_ms) {
+  StallMonitor::Activity activity(
+      QStringLiteral("batch of %1 (%2)").arg(paths.size()).arg(paths.value(0)));
   // Same contract as the UI-thread batch, but the transport thread only drops
   // answers into a queue: this thread reports them, so `on_result` never runs
   // on the network thread and the page keeps its own state single-threaded.
@@ -534,18 +607,13 @@ void GatewayHttp::GetJsonBatchOffThread(const QStringList& paths,
   auto jobs = std::make_shared<std::vector<std::shared_ptr<Job>>>();
   auto start = std::make_shared<std::function<void(int)>>();
   *start = [this, paths, jobs, push](int index) {
-    QString ticket;
-    QString ticket_error;
-    if (!MintTicket(&ticket, &ticket_error)) {
-      Result result;
-      result.error = ticket_error;
-      push(index, result);
-      return;
-    }
+    // The transport thread mints the ticket, so a batch started here does not
+    // spend this thread's time on the control socket.
+    Request request;
+    request.method = "GET";
+    request.scoped_path = paths.at(index);
     jobs->push_back(StartOffThread(
-        "GET", ScopedUrl(endpoint_, profile_name_, paths.at(index)), ticket,
-        QByteArray(), QByteArray(), true,
-        [push, index](const Result& result) { push(index, result); }));
+        request, [push, index](const Result& result) { push(index, result); }));
   };
   for (int i = 0; i < static_cast<int>(paths.size()); ++i) {
     (*start)(i);
@@ -620,6 +688,94 @@ void GatewayHttp::GetJsonBatchOffThread(const QStringList& paths,
     on_result(i, false, QJsonDocument(),
               QStringLiteral("gateway request timed out"));
   }
+}
+
+void GatewayHttp::GetJsonAsync(const QString& path, QObject* receiver,
+                               ReplyCallback on_reply, bool authenticate,
+                               int timeout_ms) {
+  RequestJsonAsync("GET", path, QJsonObject(), receiver, std::move(on_reply),
+                   authenticate, timeout_ms);
+}
+
+void GatewayHttp::RequestJsonAsync(const QByteArray& method,
+                                   const QString& path, const QJsonObject& body,
+                                   QObject* receiver, ReplyCallback on_reply,
+                                   bool authenticate, int timeout_ms) {
+  if (receiver == nullptr || !on_reply) {
+    return;
+  }
+  BatchReplyCallback wrapped =
+      [on_reply = std::move(on_reply)](int, const Reply& reply) {
+        on_reply(reply);
+      };
+  StartAsync(method, path, body, receiver, wrapped, 0, authenticate, timeout_ms,
+             false);
+}
+
+void GatewayHttp::GetJsonBatchAsync(const QStringList& paths, QObject* receiver,
+                                    BatchReplyCallback on_reply,
+                                    bool authenticate, int timeout_ms) {
+  if (receiver == nullptr || !on_reply || paths.isEmpty()) {
+    return;
+  }
+  for (int i = 0; i < static_cast<int>(paths.size()); ++i) {
+    StartAsync("GET", paths.at(i), QJsonObject(), receiver, on_reply, i,
+               authenticate, timeout_ms, false);
+  }
+}
+
+void GatewayHttp::StartAsync(const QByteArray& method, const QString& path,
+                             const QJsonObject& body, QObject* receiver,
+                             const BatchReplyCallback& on_reply, int index,
+                             bool authenticate, int timeout_ms, bool retried) {
+  // Nothing here blocks: the route is resolved, and its single-use ticket
+  // minted, on the transport thread. See `Request::scoped_path`.
+  const QByteArray payload =
+      body.isEmpty() ? QByteArray()
+                     : QJsonDocument(body).toJson(QJsonDocument::Compact);
+  const int timeout = timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs;
+  const std::shared_ptr<std::atomic<quint64>> epoch = abort_epoch_;
+  const quint64 started_at = epoch->load();
+  Request request;
+  request.method = method;
+  request.scoped_path = path;
+  request.authenticate = authenticate;
+  request.body = payload;
+  request.transfer_timeout_ms = timeout;
+  StartOffThread(
+      request,
+      [this, epoch, started_at, receiver, on_reply, index, retried, method,
+       path, body, authenticate, timeout_ms](const Result& result) {
+        if (epoch->load() != started_at) {
+          return;
+        }
+        // Tickets are single use: a 401 means this one was spent or the
+        // gateway instance moved, so the path is retried once with a fresh
+        // one. The retry is posted rather than issued from this thread so it
+        // queues behind whatever the caller already asked for.
+        if (result.status == 401 && !retried) {
+          QMetaObject::invokeMethod(
+              receiver,
+              [this, epoch, started_at, method, path, body, receiver,
+               on_reply, index, authenticate, timeout_ms]() {
+                if (epoch->load() != started_at) {
+                  return;
+                }
+                StartAsync(method, path, body, receiver, on_reply, index,
+                           authenticate, timeout_ms, true);
+              },
+              Qt::QueuedConnection);
+          return;
+        }
+        Reply reply;
+        reply.ok = result.ok;
+        reply.status = result.status;
+        reply.error = result.error;
+        reply.document = result.document;
+        QMetaObject::invokeMethod(
+            receiver, [on_reply, index, reply]() { on_reply(index, reply); },
+            Qt::QueuedConnection);
+      });
 }
 
 GatewayHttp::Result GatewayHttp::ReadReply(QNetworkReply* reply,
@@ -748,8 +904,9 @@ bool GatewayHttp::PostMultipart(const QString& path, const QString& file_path,
     if (!MintTicket(&ticket, error)) {
       return false;
     }
-    last = Perform("POST", ScopedUrl(endpoint_, profile_name_, path), ticket,
-                   body, content_type);
+    last = Perform(
+        "POST", ScopedUrl(EndpointSnapshot(), profile_name_, path), ticket,
+        body, content_type);
     if (last.ok) {
       if (uploaded_path != nullptr) {
         *uploaded_path =
@@ -775,8 +932,9 @@ bool GatewayHttp::DownloadFile(const QString& path, const QString& local_path,
     if (!MintTicket(&ticket, error)) {
       return false;
     }
-    last = Perform("GET", ScopedUrl(endpoint_, profile_name_, path), ticket,
-                   QByteArray(), QByteArray(), false);
+    last = Perform(
+        "GET", ScopedUrl(EndpointSnapshot(), profile_name_, path), ticket,
+        QByteArray(), QByteArray(), false);
     if (last.ok) {
       QSaveFile file(local_path);
       if (!file.open(QIODevice::WriteOnly) || file.write(last.data) < 0 ||
@@ -815,8 +973,9 @@ bool GatewayHttp::RequestJson(const QString& method, const QString& path,
     if (authenticate && !MintTicket(&ticket, error)) {
       return false;
     }
-    last = Perform(verb, ScopedUrl(endpoint_, profile_name_, path), ticket,
-                   payload, QByteArray(), true, timeout_ms);
+    last = Perform(
+        verb, ScopedUrl(EndpointSnapshot(), profile_name_, path), ticket,
+        payload, QByteArray(), true, timeout_ms);
     if (last.ok) {
       if (document != nullptr) {
         *document = last.document;

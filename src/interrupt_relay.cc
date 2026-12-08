@@ -9,6 +9,7 @@
 
 #include "src/gateway_protocol.h"
 #include "src/gateway_socket.h"
+#include "src/stall_monitor.h"
 
 namespace hermes::ui {
 
@@ -30,6 +31,7 @@ void InterruptRelay::Start() {
   if (socket_ != nullptr) {
     return;
   }
+  StallMonitor::Install(QStringLiteral("relay-%1").arg(profile_name_));
   // Construct the socket here, on the relay thread. A QWebSocket value member
   // cannot be moved safely with its owner across thread affinity boundaries.
   socket_ = new GatewaySocket(home_, profile_name_, endpoint_, this, false);

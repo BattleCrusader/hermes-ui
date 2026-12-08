@@ -169,6 +169,7 @@ add_executable(hermes_ui MACOSX_BUNDLE
   src/notification_prefs.cc
   src/notification_nav.cc
   src/notification_service.cc
+  src/stall_monitor.cc
   src/widget_theme.cc
   src/composer.cc
   src/detached_chat.cc
@@ -285,6 +286,7 @@ add_executable(hermes_ui_tests
   src/audio_data_url.cc
   src/notification_prefs.cc
   src/notification_nav.cc
+  src/stall_monitor.cc
   src/native_prefs.cc
   src/slash_commands.cc
   src/prompt_submit.cc
@@ -549,6 +551,7 @@ add_executable(hermes_gateway_tests
   src/client_identity.cc
   src/gateway_http.cc
   src/gateway_endpoint.cc
+  src/stall_monitor.cc
 )
 
 add_executable(hermes_protocol_tests
