@@ -5,6 +5,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QCompleter>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -47,6 +48,9 @@
 #include <QWebSocket>
 #include <QWebSocketServer>
 #include <QtTest>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -56,6 +60,7 @@
 #include "src/cache_store.h"
 #include "src/composer.h"
 #include "src/composer_history.h"
+#include "src/digest.h"
 #include "src/flow_layout.h"
 #include "src/input_cache.h"
 #include "src/message_history.h"
@@ -185,6 +190,7 @@ class PreferencesTest : public QObject {
   void cdpClientDiscoversHttpAndAttachesBrowserTarget();
   void browserAutomationDialogSurfacesControls();
   void historyHydratesAndPreservesDisplayReasoning();
+  void cacheKeyDigestRetainsNothing();
 };
 
 void PreferencesTest::attachmentAttachRpcMatchesMediaType() {
@@ -4793,6 +4799,40 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
   QVERIFY(!committed.contains(QStringLiteral("tracked.txt")));
   QTRY_VERIFY(has_git_path(QStringLiteral("tracked.txt")));
   QTRY_VERIFY(!has_git_path(QStringLiteral("commit-me.txt")));
+}
+
+void PreferencesTest::cacheKeyDigestRetainsNothing() {
+  // A fresh QCryptographicHash retains ~9 KB of OpenSSL method blocks and never
+  // gives them back, so hashing a cache key per write grew the app from 160 MB
+  // to 2 GB in a day. Reusing one hasher per thread returns the same bytes and
+  // costs nothing: keep it that way.
+  const QByteArray value("ceo");
+  const QByteArray sha256 =
+      QCryptographicHash::hash(value, QCryptographicHash::Sha256);
+  const QByteArray sha1 =
+      QCryptographicHash::hash(value, QCryptographicHash::Sha1);
+  QCOMPARE(hermes::ui::Digest(value, QCryptographicHash::Sha256), sha256);
+  QCOMPARE(hermes::ui::Digest(value, QCryptographicHash::Sha1), sha1);
+  // Switching algorithms and switching back keeps both digests correct.
+  QCOMPARE(hermes::ui::Digest(value, QCryptographicHash::Sha256), sha256);
+#if defined(__APPLE__)
+  malloc_statistics_t before{};
+  malloc_zone_statistics(malloc_default_zone(), &before);
+  constexpr int kCalls = 2000;
+  for (int i = 0; i < kCalls; ++i) {
+    (void)hermes::ui::Digest(value, QCryptographicHash::Sha256);
+  }
+  malloc_statistics_t after{};
+  malloc_zone_statistics(malloc_default_zone(), &after);
+  const qint64 retained =
+      qint64(after.size_in_use) - qint64(before.size_in_use);
+  // The leaking version retained ~18 MB here; a megabyte of slack covers the
+  // QByteArray churn of the loop itself.
+  QVERIFY2(retained < 1024 * 1024,
+           qPrintable(QStringLiteral("digest retained %1 bytes over %2 calls")
+                          .arg(retained)
+                          .arg(kCalls)));
+#endif
 }
 
 QTEST_MAIN(PreferencesTest)

@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "src/digest.h"
+
 namespace hermes::ui {
 namespace {
 
@@ -27,9 +29,7 @@ constexpr qint64 kMaxCacheBytes = 4 * 1024 * 1024;
 QString ProfileKey(const QString& profile) {
   const QString value = profile.isEmpty() ? QStringLiteral("default") : profile;
   return QString::fromLatin1(
-      QCryptographicHash::hash(value.toUtf8(), QCryptographicHash::Sha256)
-          .toHex()
-          .left(20));
+      Digest(value.toUtf8(), QCryptographicHash::Sha256).toHex().left(20));
 }
 
 QString CachePath(const QString& prefix, const QString& profile) {

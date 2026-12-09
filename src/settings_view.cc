@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/digest.h"
 #include "src/fallback_models.h"
 #include "src/native_prefs.h"
 #include "src/search_completion.h"
@@ -1094,7 +1095,7 @@ QString SettingsView::DataPageSignature(const QString& id) const {
   const QByteArray compact =
       QJsonDocument(state).toJson(QJsonDocument::Compact);
   return QString::fromLatin1(
-      QCryptographicHash::hash(compact, QCryptographicHash::Sha1).toHex());
+      Digest(compact, QCryptographicHash::Sha1).toHex());
 }
 
 void SettingsView::RebuildForm() {
