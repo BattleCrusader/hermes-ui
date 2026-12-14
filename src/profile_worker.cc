@@ -37,6 +37,11 @@
 namespace hermes::ui {
 namespace {
 
+// How long a submit held for an attach waits before the worker asks again, and
+// how many times it asks before reporting the failure.
+constexpr qint64 kAttachRetryIntervalMs = 3000;
+constexpr int kAttachRetryLimit = 5;
+
 // `/api/sessions` caps one page at 100. The sidebar mirrors the project tree's
 // source filter so project counts and nested rows agree; it walks pages up to
 // the same 500-session window instead of stopping at a stale first page.
@@ -452,7 +457,6 @@ void ProfileWorker::AttachIfForeground() {
   }
   if (socket_ != nullptr && socket_->IsConnected() &&
       attached_session_id_ != session_id) {
-    attached_session_id_ = session_id;
     RequestResume(session_id);
   }
 }
@@ -465,12 +469,67 @@ void ProfileWorker::RequestResume(const QString& stored_session_id) {
   if (id < 0) {
     return;
   }
+  // The request is recorded, not the attachment: the answer is the only thing
+  // that says the gateway now holds a subscription for this chat (see
+  // `subscribed_session_id_`), and a refusal must not leave the next submit
+  // believing one landed.
+  attached_session_id_ = stored_session_id;
+  attach_requested_ms_ = QDateTime::currentMSecsSinceEpoch();
   // Remember which stored id this answer is about. `session.resume` is the one
   // request that re-keys a conversation (compaction hands it a fresh runtime
   // id), so without this the answer cannot be tied back to the sidebar row and
   // the worker keeps every later session-scoped RPC on the dead stored id.
   pending_resume_id_ = id;
   pending_resume_session_ = stored_session_id;
+}
+
+void ProfileWorker::FailAttach(const QString& session_id,
+                               const QString& error) {
+  // This connection is not subscribed to the chat, whatever the request that
+  // was refused recorded. Leaving `attached_session_id_` set made every later
+  // submit go out to the gateway to be refused with the bare code
+  // `permission_denied` until the chat was reselected.
+  if (attached_session_id_ == session_id) {
+    attached_session_id_.clear();
+  }
+  if (subscribed_requested_id_ == session_id) {
+    subscribed_requested_id_.clear();
+    subscribed_session_id_.clear();
+  }
+  // `storage_unavailable` is the recovery path's catch-up adoption, which the
+  // gateway has already scheduled: a moment later the attach succeeds.
+  const QString text =
+      error.contains(QStringLiteral("storage_unavailable"))
+          ? QStringLiteral(
+                "This chat is still being restored - send again in a moment")
+          : QStringLiteral("Could not open the chat: %1").arg(error);
+  PromptOperation* operation = prompt_operations_.Active();
+  if (operation != nullptr && operation->awaiting_attach &&
+      operation->session_id == session_id) {
+    operation->awaiting_attach = false;
+    FailActivePromptOperation(
+        text, operation->kind == PromptOperation::Kind::kPrompt &&
+                  !operation->queued);
+  } else {
+    PublishError(text);
+  }
+  constexpr int kAttachRetryDelayMs = 800;
+  if (error.contains(QStringLiteral("storage_unavailable")) &&
+      attach_retries_ < 1) {
+    ++attach_retries_;
+    QTimer::singleShot(kAttachRetryDelayMs, this, [this, session_id]() {
+      QString selected;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        selected = state_.selected_session_id;
+      }
+      if (selected != session_id || socket_ == nullptr ||
+          !socket_->IsConnected()) {
+        return;
+      }
+      RequestResume(session_id);
+    });
+  }
 }
 
 void ProfileWorker::SelectSession(const QString& session_id) {
@@ -537,6 +596,9 @@ void ProfileWorker::SelectSession(const QString& session_id) {
     state_.status_text = QStringLiteral("loading");
     history_loaded_ = false;
     attached_session_id_.clear();
+    subscribed_requested_id_.clear();
+    subscribed_session_id_.clear();
+    attach_retries_ = 0;
     runtime_session_id_.clear();
     state_.requests.clear();
     state_.todos.clear();
@@ -844,8 +906,27 @@ void ProfileWorker::SubmitActivePromptOperation() {
     return;
   }
 
+  // A connection the gateway has not subscribed to the chat refuses a submit
+  // with the bare code `permission_denied`, and the subscription only exists
+  // once a `session.resume` answers. A send that beat that answer (a fast Enter
+  // after opening a chat, a reconnect, an attach the gateway refused for a
+  // catch-up it had already scheduled) is held here and released by the answer
+  // instead of failing, so the code never reaches the status bar.
+  if (subscribed_session_id_.isEmpty() ||
+      subscribed_requested_id_ != operation->session_id) {
+    operation->awaiting_attach = true;
+    if (attached_session_id_ != operation->session_id) {
+      RequestResume(operation->session_id);
+    }
+    return;
+  }
+  // The id the gateway filed this chat's subscription under: a compaction hands
+  // the same conversation a fresh runtime id, and a frame naming the older one
+  // belongs to a chat this connection is not attached to.
+  const QString wire_session_id = subscribed_session_id_;
+
   if (operation->kind == PromptOperation::Kind::kSteer) {
-    const int id = socket_->SteerSession(operation->session_id, operation->text,
+    const int id = socket_->SteerSession(wire_session_id, operation->text,
                                          operation->execution_generation);
     if (id < 0) {
       FailActivePromptOperation(QStringLiteral("gateway is not connected"),
@@ -864,11 +945,11 @@ void ProfileWorker::SubmitActivePromptOperation() {
     return;
   }
   qInfo("send session=%.12s chars=%lld rewind_row=%lld queued=%d",
-        qUtf8Printable(operation->session_id),
+        qUtf8Printable(wire_session_id),
         static_cast<qint64>(operation->text.size()),
         operation->rewind_before_row_id, operation->queued ? 1 : 0);
-  const int id = socket_->SendPrompt(operation->session_id, operation->text,
-                                     operation->queued);
+  const int id =
+      socket_->SendPrompt(wire_session_id, operation->text, operation->queued);
   if (id < 0) {
     FailActivePromptOperation(QStringLiteral("Could not submit the prompt"),
                               !operation->queued);
@@ -1386,7 +1467,38 @@ void ProfileWorker::Refresh() {
     // and queued rows converge even if the old subscription went silent.
     if (socket_ != nullptr && socket_->IsConnected()) {
       RequestResume(selected);
-      attached_session_id_ = selected;
+    }
+  }
+  // A submit is held until the attach it needs answers. The answer can be lost
+  // with the socket still up (a gateway that dropped the request), and nothing
+  // else would ask again: re-issue it here rather than leave the composer
+  // waiting on a reply that is never coming. This poll runs every 60 ms, so the
+  // retry is spaced out and counted: asking on every tick would trade one
+  // request storm for another, and an attach that keeps failing is a failure to
+  // report rather than something to keep asking about.
+  if (PromptOperation* operation = prompt_operations_.Active();
+      operation != nullptr && operation->awaiting_attach &&
+      socket_ != nullptr && socket_->IsConnected() &&
+      now - attach_requested_ms_ > kAttachRetryIntervalMs) {
+    if (attach_retries_ >= kAttachRetryLimit) {
+      const QString session_id = operation->session_id;
+      operation->awaiting_attach = false;
+      qInfo("profile %s: giving up the attach to %.12s after %d tries",
+            qUtf8Printable(name_), qUtf8Printable(session_id),
+            attach_retries_);
+      attached_session_id_.clear();
+      FailActivePromptOperation(
+          QStringLiteral("Could not open the chat: the gateway is not "
+                         "answering its attach"),
+          operation->kind == PromptOperation::Kind::kPrompt &&
+              !operation->queued);
+    } else {
+      ++attach_retries_;
+      qInfo("profile %s: re-attaching %.12s for a held submit (try %d)",
+            qUtf8Printable(name_), qUtf8Printable(operation->session_id),
+            attach_retries_);
+      attached_session_id_.clear();
+      RequestResume(operation->session_id);
     }
   }
 }
@@ -4012,9 +4124,14 @@ void ProfileWorker::OnSocketDisconnected() {
     state_.gateway_ready = false;
     state_.status_text = QStringLiteral("reconnecting");
     attached_session_id_.clear();
+    subscribed_requested_id_.clear();
+    subscribed_session_id_.clear();
+    attach_retries_ = 0;
     runtime_session_id_.clear();
     stored_session_by_runtime_.clear();
     pending_session_mutations_.clear();
+    pending_resume_id_ = -1;
+    pending_resume_session_.clear();
     pending_receipt_id_ = -1;
     state_.requests.clear();
     PublishLocked();
@@ -5157,15 +5274,18 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     if (!error.isEmpty()) {
       admission_id_.clear();
       admission_status_.clear();
+      receipt_admission_.clear();
       return;
     }
     const QString status = result.value(QStringLiteral("status")).toString();
     admission_status_ = status;
     if (status == QStringLiteral("terminal")) {
       admission_id_.clear();
+      receipt_admission_.clear();
     } else if (status == QStringLiteral("unknown")) {
       const QString admission = admission_id_;
       admission_id_.clear();
+      receipt_admission_.clear();
       Note(QStringLiteral("Turn admission %1 was not found; refreshed "
                           "history")
                .arg(admission.left(8)));
@@ -5359,6 +5479,11 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       state_.status_text = QStringLiteral("ready");
       history_loaded_ = true;
       attached_session_id_ = session_id;
+      // `session.create` resumes the new chat on this connection before it
+      // answers, so the subscription already exists under the id it returned.
+      subscribed_requested_id_ = session_id;
+      subscribed_session_id_ = session_id;
+      attach_retries_ = 0;
       runtime_session_id_.clear();
       SessionSummary placeholder;
       placeholder.id = session_id;
@@ -5379,7 +5504,23 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
   }
 
   if (!error.isEmpty()) {
+    if (!resume_requested.isEmpty()) {
+      FailAttach(resume_requested, error);
+      return;
+    }
     PublishError(error);
+    return;
+  }
+
+  // Everything below describes a `session.resume` answer: the still-open
+  // requests it re-delivers, the runtime id and pending snapshot it carries,
+  // and the attach it completes. Any other unmatched answer (a replay page, a
+  // capability frame, `approval.respond`, ...) must not be folded in: this
+  // block re-sends `prompt.receipt` whenever an admission is still open, so a
+  // stray answer here started one new request per reply. Each receipt answer
+  // was stray by then (the single slot had already been overwritten), which
+  // fed the next one -- a self-sustaining 100-1000 req/s gateway flood.
+  if (resume_requested.isEmpty()) {
     return;
   }
 
@@ -5490,7 +5631,11 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     }
   }
   if (!receipt_session.isEmpty() && !receipt_admission.isEmpty() &&
-      socket_ != nullptr) {
+      socket_ != nullptr && receipt_admission_ != receipt_admission) {
+    // One poll per admission is enough: the event stream reports the
+    // transition, and re-asking on every resume (or re-attach) of the same
+    // turn only adds load to a gateway already running it.
+    receipt_admission_ = receipt_admission;
     pending_receipt_id_ = socket_->RequestRpc(
         QStringLiteral("prompt.receipt"),
         BuildPromptReceiptParams(receipt_session, receipt_admission));
@@ -5504,6 +5649,28 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
   }
   for (const PendingSlashRequest& request : reslash) {
     ReissueSlash(request);
+  }
+  // The gateway holds a subscription for this chat now, filed under the id its
+  // answer names. Record both halves before releasing anything: a submit is
+  // gated on the row id it asked about and travels with the id the gateway
+  // actually holds, which differ after a compaction.
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    subscribed_requested_id_ = resume_requested;
+    subscribed_session_id_ = runtime.isEmpty() ? resume_requested : runtime;
+    attach_retries_ = 0;
+  }
+  if (PromptOperation* operation = prompt_operations_.Active();
+      operation != nullptr && operation->awaiting_attach &&
+      operation->session_id == resume_requested) {
+    operation->awaiting_attach = false;
+    // Resume the same path `StartNextPromptOperation` would have taken, so a
+    // prompt's attachments are still ticketed before its text goes out.
+    if (operation->attachments.isEmpty()) {
+      SubmitActivePromptOperation();
+    } else {
+      SendActivePromptAttachments();
+    }
   }
 }
 

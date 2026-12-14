@@ -49,6 +49,11 @@ struct PromptOperation {
   bool attachment_refs_applied = false;
   // The prompt.submit or session.steer RPC currently awaiting a response.
   int request_id = -1;
+  // The gateway refuses a submit on a connection it has not subscribed to the
+  // chat (`permission_denied`), and the subscription only exists once
+  // `session.resume` answers. An operation held here has been sent to the
+  // gateway as the attach it needs and is released by that answer.
+  bool awaiting_attach = false;
   // A steer appends its user row at submit time so later prompts cannot jump
   // ahead of it in the transcript. The id lets a rejected steer remove that
   // optimistic row, and lets fallback reuse it instead of appending twice.

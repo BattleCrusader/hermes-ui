@@ -241,6 +241,9 @@ class ProfileWorker : public QObject {
   void RefreshHistoryAfterRewind(const QString& session_id);
   void FailActivePromptOperation(const QString& error, bool ends_turn);
   void FinishActivePromptOperation();
+  // A refused `session.resume`: drop the attachment it claimed, tell the user
+  // in words, and retry once when the refusal named a catch-up still running.
+  void FailAttach(const QString& session_id, const QString& error);
   void FlushDeferredPrompts();
   void FailDeferredPrompts(const QString& error);
   // `full` hydrates the whole recent-session window. Background profiles only
@@ -351,6 +354,21 @@ class ProfileWorker : public QObject {
   qint64 last_event_ms_ = 0;
   QString attached_session_id_;
   QString runtime_session_id_;
+  // The subscription the gateway confirmed for this connection: the row id the
+  // `session.resume` asked about, and the id its answer filed the subscription
+  // under. A compaction hands the same chat a fresh runtime id, so the two can
+  // differ, and a submit must name the second. Both stay empty until an attach
+  // actually lands -- `attached_session_id_` only records that one was asked
+  // for, and a refused attach leaves it set unless it is cleared here.
+  QString subscribed_requested_id_;
+  QString subscribed_session_id_;
+  // Transient attach refusals (`storage_unavailable` names a compression
+  // catch-up the gateway has already scheduled) get one automatic retry, and a
+  // submit held for an attach that never answers is retried on a spaced timer.
+  int attach_retries_ = 0;
+  // When the newest `session.resume` went out, so the retry cannot fall into
+  // the 60 ms refresh poll and turn a stuck attach into a request storm.
+  qint64 attach_requested_ms_ = 0;
   QHash<QString, QString> stored_session_by_runtime_;
   int pending_create_id_ = -1;
   QString pending_create_project_id_;
@@ -467,6 +485,9 @@ class ProfileWorker : public QObject {
   PendingPromptTracker pending_prompts_;
   bool pending_prompts_baseline_ready_ = false;
   int pending_receipt_id_ = -1;
+  // The admission `pending_receipt_id_`/the last poll asked about. A resume of
+  // the same turn must not stack a second `prompt.receipt` on top.
+  QString receipt_admission_;
   bool history_loaded_ = false;
   // Full prompt lineage per session, built by paging backwards through
   // include_compacted messages once per worker lifetime.
