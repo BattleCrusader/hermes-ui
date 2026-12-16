@@ -203,6 +203,10 @@ class Supervisor {
   using RpcCallback = SkillHubCallback;
   void RequestRpc(int index, const QString& method, const QJsonObject& params,
                   RpcCallback done);
+  // Fenced `session.mutate operation=branch`: the worker reads the live
+  // revision/generation from the mutation snapshot, then sends the mutate.
+  void BranchSession(int index, const QString& session_id,
+                      qint64 through_message_id, RpcCallback done);
   bool GetSkillContent(const QString& name, QString* content, QString* path,
                        QString* error);
   bool ListOfficialSkills(QJsonArray* skills, QString* error);

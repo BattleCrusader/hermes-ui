@@ -1819,16 +1819,13 @@ void MainWindow::BranchFromMessage(const ChatMessage& message) {
     return;
   }
   QString cwd;
-  int revision = 0;
   for (const SessionSummary& session : snapshot->sessions) {
     if (session.id == session_id) {
       cwd = session.cwd;
-      revision = session.revision;
       break;
     }
   }
   const int active = supervisor_.active_index();
-  const int generation = supervisor_.ExecutionGeneration(active);
   const QString profile = supervisor_.ProfileName(active);
   const QString key = QUuid::createUuid().toString(QUuid::WithoutBraces);
   const QJsonArray seed = BuildBranchSeedMessages(snapshot->messages, index);
@@ -1860,14 +1857,12 @@ void MainWindow::BranchFromMessage(const ChatMessage& message) {
   // `session.branch` is only registered by the legacy TUI sidecar; an
   // authority-backed gateway serves the same operation as the canonical
   // revision-fenced `session.mutate operation=branch`. `through_message_id`
-  // is the durable physical row the branch copies through.
-  const QJsonObject branch_payload{
-      {QStringLiteral("through_message_id"), message.row_id}};
-  const QJsonObject mutate_params = BuildSessionMutateParams(
-      session_id, key, revision, QStringLiteral("branch"), branch_payload,
-      generation);
-  supervisor_.RequestRpc(
-      active, QStringLiteral("session.mutate"), mutate_params,
+  // is the durable physical row the branch copies through. The worker reads
+  // the fence from the mutation snapshot: the event stream's turn generation
+  // is -1 while a chat sits idle, and a mutate fenced with -1 is refused as
+  // `invalid_params` before it ever reaches the operation.
+  supervisor_.BranchSession(
+      active, session_id, message.row_id,
       [this, active, session_id, cwd, profile, key, count, seed, finish](
           const QJsonObject& result, const QString& error) {
         if (error.isEmpty()) {

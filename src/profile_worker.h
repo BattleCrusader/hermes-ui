@@ -191,6 +191,10 @@ class ProfileWorker : public QObject {
   void TranscribeAudio(quint64 token, const QString& path);
   // Canonical RPC pass-through for session lifecycle mutations.
   void SendRpc(quint64 token, const QString& method, const QJsonObject& params);
+  // Fenced `session.mutate operation=branch`: read the revision/generation
+  // fence from the mutation snapshot, then send the mutate.
+  void BranchSession(quint64 token, const QString& session_id,
+                     qint64 through_message_id);
 
  signals:
   void HubRequestFinished(quint64 token, const QJsonObject& result,

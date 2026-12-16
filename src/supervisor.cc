@@ -1670,6 +1670,24 @@ void Supervisor::RequestRpc(int index, const QString& method,
                             Q_ARG(QJsonObject, params));
 }
 
+void Supervisor::BranchSession(int index, const QString& session_id,
+                                qint64 through_message_id, RpcCallback done) {
+  if (index < 0 || index >= profile_count()) {
+    done(QJsonObject(), QStringLiteral("No active profile"));
+    return;
+  }
+  ProfileWorker* worker = entries_[static_cast<std::size_t>(index)].worker;
+  if (worker == nullptr) {
+    done(QJsonObject(), QStringLiteral("Profile is not running"));
+    return;
+  }
+  const quint64 token = next_rpc_token_++;
+  rpc_callbacks_[token] = std::move(done);
+  QMetaObject::invokeMethod(worker, "BranchSession", Qt::QueuedConnection,
+                            Q_ARG(quint64, token), Q_ARG(QString, session_id),
+                            Q_ARG(qint64, through_message_id));
+}
+
 bool Supervisor::GetToolsetConfig(const QString& name, QJsonObject* config,
                                   QString* error) {
   if (name.isEmpty()) {

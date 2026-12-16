@@ -3508,6 +3508,35 @@ void ProfileWorker::SendRpc(quint64 token, const QString& method,
   pending_rpc_[id] = token;
 }
 
+void ProfileWorker::BranchSession(quint64 token, const QString& session_id,
+                                  qint64 through_message_id) {
+  if (shutting_down_ || socket_ == nullptr || !socket_->IsConnected()) {
+    emit RpcFinished(token, QJsonObject(),
+                     QStringLiteral("Gateway is not connected"));
+    return;
+  }
+  int revision = 0;
+  int generation = -1;
+  if (!FetchMutationFence(session_id, &revision, &generation)) {
+    emit RpcFinished(token, QJsonObject(),
+                     QStringLiteral("Could not read the chat's revision"));
+    return;
+  }
+  const QJsonObject payload{
+      {QStringLiteral("through_message_id"), through_message_id}};
+  const int id = socket_->SessionMutate(session_id, QStringLiteral("branch"),
+                                        payload, revision, generation);
+  if (id < 0) {
+    emit RpcFinished(token, QJsonObject(),
+                     QStringLiteral("Gateway is not connected"));
+    return;
+  }
+  qInfo("branch profile=%s row=%lld revision=%d generation=%d",
+        qUtf8Printable(name_), static_cast<long long>(through_message_id),
+        revision, generation);
+  pending_rpc_[id] = token;
+}
+
 void ProfileWorker::SpeakText(quint64 token, const QString& text) {
   if (http_ == nullptr) {
     emit SpeechFinished(token, QJsonObject(),
