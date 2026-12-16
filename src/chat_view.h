@@ -121,6 +121,9 @@ class ChatView : public QScrollArea {
   // carry an inner text rect so tests can prove text stays inside the card.
   std::vector<std::pair<QRectF, QRectF>> BlockRectsForTest(
       BlockKind kind) const;
+  // Test seam: the copy unit the pointer is over. The chip is painted, not a
+  // widget, so the unit it would copy is the only thing a test can observe.
+  QString HoveredCopyUnitTextForTest() const;
   QRectF MessageBodyRectForTest(int message_index) const;
   // Test seam: the actual highlight rectangles painted for the current text
   // selection. Wrapped and multi-paragraph documents must contribute one rect

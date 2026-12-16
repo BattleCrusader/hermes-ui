@@ -42,6 +42,31 @@ jumps and generated-artifact versions), and a chat-header session search bar wit
 | 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale); marketplace themes and 68 subpages/pickers missing |
 | 8 | Parity audit | All routes, 307 REST paths, 26 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 146/307 paths seen, 161 gaps, 3 native-only); event and route rows still enforced by hand |
 
+## Status update — 2026-12-15 (a reply's prose copies as one block)
+
+**A run of prose is ONE copyable block. The chip rides at the run's first line
+and copies every paragraph in it, the way a code card's Copy copies its card.**
+
+- [x] Copy units are built during layout (`LaidMessage::CopyUnit`): a
+      contiguous run of paragraph, heading, bullet, table and footnote blocks is
+      one unit, and a tool row's output, an artifact row and an image row are
+      units of their own. A card with a header Copy (code, quote) and a rule end
+      the run without owning a unit. This supersedes both earlier attempts: the
+      per-block chips below (one icon beside every paragraph) and the
+      no-chip-for-prose pass that removed the affordance entirely.
+- [x] Hovering **any** line of a unit reveals its chip, so pointing at the fifth
+      paragraph of a ten-paragraph answer still shows the one chip that copies
+      the whole answer's text, not a chip per paragraph.
+- [x] The clipboard keeps the shape the reader saw: `ClipboardBlockText`
+      restores list markers and task boxes, keeps a rule out of the text, gives
+      a tool row its output rather than its name, and appends the path an
+      artifact or image row names.
+- [x] `copyChipsStayOnPasteableUnits` asserts five units on an eleven-block
+      message with their exact clipboard text, that no inner block of a run owns
+      a chip, and that hovering the heading, the bullet and the footnote reports
+      the run each belongs to (`ChatView::HoveredCopyUnitTextForTest`). Full
+      native suite **10/10 passed**.
+
 ## Status update — 2026-11-26 (branching is a session mutation)
 
 - **“Branch from here” now calls the method the running gateway actually

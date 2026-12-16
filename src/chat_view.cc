@@ -80,6 +80,8 @@ bool HasCardHeader(BlockKind kind);
 QString QuoteMarkdownText(const QString& text);
 QString CopyableBlockText(const MessageBlock& block);
 bool HasCopyableBlockText(const MessageBlock& block);
+bool BlockIsOwnCopyUnit(BlockKind kind);
+QString ClipboardBlockText(const MessageBlock& block);
 
 // User prompts are shown and copied as the author wrote them. Blocks strip
 // list markers ("1. " and "- ") because they are presentation metadata, so
@@ -607,13 +609,12 @@ class TranscriptWidget : public QWidget {
                              QRectF(block.rect.left(), block.rect.top(),
                                     block.rect.width(), 28)});
         }
-        if (!HasCardHeader(block.source.kind) &&
-            HasCopyableBlockText(block.source)) {
-          targets.push_back({QStringLiteral("chat:copyblock:%1:%2")
-                                 .arg(i)
-                                 .arg(b),
-                             BlockCopyButtonRect(block)});
-        }
+      }
+      // One chip per copyable unit, named by the block the unit starts on.
+      for (const LaidMessage::CopyUnit& unit : messages_[i].copy_units) {
+        targets.push_back(
+            {QStringLiteral("chat:copyblock:%1:%2").arg(i).arg(unit.first),
+             unit.rect});
       }
     }
     return targets;
@@ -627,6 +628,7 @@ class TranscriptWidget : public QWidget {
   QRectF SelectionBounds() const;
   std::vector<std::pair<QRectF, QRectF>> BlockRectsForTest(
       BlockKind kind) const;
+  QString HoveredCopyUnitTextForTest() const;
   QRectF MessageBodyRectForTest(int message_index) const;
   QColor FirstCodeForegroundForTest() const;
   void SetContentMaxWidth(int pixels);
@@ -667,6 +669,18 @@ class TranscriptWidget : public QWidget {
   struct LaidMessage {
     ChatMessage source;
     std::size_t index = 0;
+    // One copyable unit of a reply: a contiguous run of flowing prose, or a
+    // single self-contained row (a tool's output, an artifact, an image). The
+    // chip rides at `rect` -- the unit's first line, the way a code card's Copy
+    // sits at the top of its card -- and copies the whole `text`.
+    struct CopyUnit {
+      std::size_t first = 0;
+      std::size_t last = 0;
+      QString text;
+      QRectF rect;
+      QRectF span;
+    };
+    std::vector<CopyUnit> copy_units;
     // Per-message "Copy" chip (user and assistant bubbles).
     QRectF copy_rect;
     // Per-message Edit (user) / Retry (assistant) chip.
@@ -759,7 +773,8 @@ class TranscriptWidget : public QWidget {
                         LaidMessage* laid_out);
   void PaintMessage(QPainter& painter, const LaidMessage& message) const;
   void PaintCodeBlock(QPainter& painter, const LaidBlock& block) const;
-  void PaintBlockCopyButton(QPainter& painter, const LaidBlock& block) const;
+  void PaintBlockCopyButton(QPainter& painter, const QRectF& rect,
+                            const QString& text) const;
   // Rendered preview for generated SVG/RTF/HTML/Markdown/CSV blocks.
   void OpenCodePreview(const QString& text, const QString& language);
   void PaintImageBlock(QPainter& painter, const LaidBlock& block) const;
@@ -773,6 +788,9 @@ class TranscriptWidget : public QWidget {
   static QRectF CopyButtonRect(const LaidBlock& block);
   static QRectF PreviewButtonRect(const LaidBlock& block);
   static QRectF BlockCopyButtonRect(const LaidBlock& block);
+  // Group the laid-out blocks into the units a reader would copy: a run of
+  // flowing prose becomes one unit, a tool/artifact/image row one of its own.
+  static void BuildCopyUnits(LaidMessage* message);
   static QString BodyText(const ChatMessage& message);
   static QString ActionTooltip(const QString& action);
   QFont MonoFont(int size, QFont::Weight weight) const;
@@ -793,7 +811,7 @@ class TranscriptWidget : public QWidget {
   std::map<QString, bool> reasoning_expanded_;
   QString copied_block_;
   int hovered_message_ = -1;
-  int hovered_block_ = -1;
+  int hovered_unit_ = -1;
   QString hovered_action_;
   QString search_query_;
   std::vector<std::size_t> search_matches_;
@@ -1602,6 +1620,18 @@ std::vector<std::pair<QRectF, QRectF>> TranscriptWidget::BlockRectsForTest(
   return rects;
 }
 
+QString TranscriptWidget::HoveredCopyUnitTextForTest() const {
+  if (hovered_message_ < 0 || hovered_unit_ < 0 ||
+      hovered_message_ >= static_cast<int>(messages_.size())) {
+    return QString();
+  }
+  const LaidMessage& message = messages_[hovered_message_];
+  if (hovered_unit_ >= static_cast<int>(message.copy_units.size())) {
+    return QString();
+  }
+  return message.copy_units[hovered_unit_].text;
+}
+
 std::vector<QRectF> TranscriptWidget::SelectionRects() const {
   return SelectionRectsBetween(SelectionFragments(SelectableRuns()));
 }
@@ -1770,7 +1800,7 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
     return;
   }
   int hovered = -1;
-  int hovered_block = -1;
+  int hovered_unit = -1;
   QString action;
   for (std::size_t index = 0; index < messages_.size(); ++index) {
     const LaidMessage& message = messages_[index];
@@ -1799,20 +1829,18 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
     } else if (message.react_rect.contains(position)) {
       action = QStringLiteral("react");
     } else {
-      for (std::size_t b = 0; b < message.blocks.size(); ++b) {
-        const LaidBlock& block = message.blocks[b];
-        if (HasCardHeader(block.source.kind) ||
-            !HasCopyableBlockText(block.source)) {
-          continue;
-        }
-        const QRectF copy = BlockCopyButtonRect(block);
-        if (copy.contains(position)) {
-          hovered_block = static_cast<int>(b);
+      // Hovering anywhere in a unit reveals its chip, wherever that unit
+      // starts: a reader pointing at the fourth paragraph of a run is still
+      // pointing at the run, and the chip names the block that gets copied.
+      for (std::size_t u = 0; u < message.copy_units.size(); ++u) {
+        const LaidMessage::CopyUnit& unit = message.copy_units[u];
+        if (unit.rect.contains(position)) {
+          hovered_unit = static_cast<int>(u);
           action = QStringLiteral("copyblock");
           break;
         }
-        if (block.rect.contains(position)) {
-          hovered_block = static_cast<int>(b);
+        if (unit.span.contains(position)) {
+          hovered_unit = static_cast<int>(u);
           break;
         }
       }
@@ -1825,10 +1853,10 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
   if (tooltip != toolTip()) {
     setToolTip(tooltip);
   }
-  if (hovered != hovered_message_ || hovered_block != hovered_block_ ||
+  if (hovered != hovered_message_ || hovered_unit != hovered_unit_ ||
       action != hovered_action_) {
     hovered_message_ = hovered;
-    hovered_block_ = hovered_block;
+    hovered_unit_ = hovered_unit;
     hovered_action_ = action;
     update();
   }
@@ -1909,23 +1937,23 @@ void TranscriptWidget::mousePressEvent(QMouseEvent* event) {
       }
     }
     for (const LaidMessage& message : messages_) {
-      for (const LaidBlock& block : message.blocks) {
-        if (!HasCardHeader(block.source.kind) &&
-            HasCopyableBlockText(block.source) &&
-            BlockCopyButtonRect(block).contains(position)) {
-          const QString text = CopyableBlockText(block.source);
-          QGuiApplication::clipboard()->setText(text);
-          copied_block_ = text;
-          InvalidateSelectableRuns();
-          QTimer::singleShot(1200, this, [this]() {
-            copied_block_.clear();
-            InvalidateSelectableRuns();
-            update();
-          });
-          update();
-          event->accept();
-          return;
+      for (const LaidMessage::CopyUnit& unit : message.copy_units) {
+        if (!unit.rect.contains(position)) {
+          continue;
         }
+        QGuiApplication::clipboard()->setText(unit.text);
+        copied_block_ = unit.text;
+        InvalidateSelectableRuns();
+        QTimer::singleShot(1200, this, [this]() {
+          copied_block_.clear();
+          InvalidateSelectableRuns();
+          update();
+        });
+        update();
+        event->accept();
+        return;
+      }
+      for (const LaidBlock& block : message.blocks) {
         if (block.source.kind == BlockKind::kTool &&
             block.rect.height() >= 28 &&
             QRectF(block.rect.left(), block.rect.top(), block.rect.width(), 28)
@@ -2680,6 +2708,7 @@ void TranscriptWidget::BuildAssistantMessage(const ChatMessage& message,
     }
     laid_out->blocks.push_back(std::move(laid_block));
   }
+  BuildCopyUnits(laid_out);
   // Reserve the desktop hover-action row even while it is invisible. Every
   // message item mounts the row so revealing it on hover never shifts the
   // transcript. Tool-only replies get the same copy/copy-full actions.
@@ -2700,20 +2729,16 @@ QString TranscriptWidget::MessageText(const ChatMessage& message) {
   }
   QString text;
   for (const MessageBlock& block : message.blocks) {
-    if (block.kind == BlockKind::kTool) {
-      // A tool row's copyable text is its output, not its name.
-      if (!block.detail.isEmpty()) {
-        if (!text.isEmpty()) {
-          text += QStringLiteral("\n\n");
-        }
-        text += block.detail;
-      }
+    if (block.kind == BlockKind::kRule) {
       continue;
     }
-    if (!text.isEmpty()) {
-      text += QStringLiteral("\n\n");
+    const QString block_text = ClipboardBlockText(block);
+    if (!block_text.trimmed().isEmpty()) {
+      if (!text.isEmpty()) {
+        text += QStringLiteral("\n\n");
+      }
+      text += block_text;
     }
-    text += block.text;
   }
   return text;
 }
@@ -2721,13 +2746,17 @@ QString TranscriptWidget::MessageText(const ChatMessage& message) {
 QString TranscriptWidget::BodyText(const ChatMessage& message) {
   QString text;
   for (const MessageBlock& block : message.blocks) {
-    if (block.kind == BlockKind::kTool) {
+    if (block.kind == BlockKind::kTool || block.kind == BlockKind::kRule) {
+      continue;
+    }
+    const QString block_text = ClipboardBlockText(block);
+    if (block_text.trimmed().isEmpty()) {
       continue;
     }
     if (!text.isEmpty()) {
       text += QStringLiteral("\n\n");
     }
-    text += block.text;
+    text += block_text;
   }
   return text;
 }
@@ -3136,11 +3165,18 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
       block.document->drawContents(&painter);
       painter.restore();
     }
-    if (hovered_message_ == message_index &&
-        hovered_block_ == static_cast<int>(b) &&
-        !IsCodeLikeBlock(block.source.kind) &&
-        HasCopyableBlockText(block.source)) {
-      PaintBlockCopyButton(painter, block);
+  }
+
+  // The chip belongs to the copy unit, not to a line: one per run of prose, at
+  // the run's first line, revealed while the pointer is anywhere inside it.
+  if (hovered_message_ == message_index) {
+    for (std::size_t u = 0; u < message.copy_units.size(); ++u) {
+      if (hovered_unit_ != static_cast<int>(u)) {
+        continue;
+      }
+      const LaidMessage::CopyUnit& unit = message.copy_units[u];
+      PaintBlockCopyButton(painter, unit.rect, unit.text);
+      break;
     }
   }
 
@@ -3251,10 +3287,9 @@ void TranscriptWidget::PaintCodeBlock(QPainter& painter,
 }
 
 void TranscriptWidget::PaintBlockCopyButton(QPainter& painter,
-                                            const LaidBlock& block) const {
-  const QRectF rect = BlockCopyButtonRect(block);
-  const bool copied = !copied_block_.isEmpty() &&
-                      copied_block_ == CopyableBlockText(block.source);
+                                            const QRectF& rect,
+                                            const QString& text) const {
+  const bool copied = !copied_block_.isEmpty() && copied_block_ == text;
   if (hovered_action_ == QStringLiteral("copyblock")) {
     FillRounded(painter, rect, 5, theme_.hover);
   }
@@ -3529,7 +3564,116 @@ bool HasCopyableBlockText(const MessageBlock& block) {
   return !CopyableBlockText(block).trimmed().isEmpty();
 }
 
+// A block that is a copyable unit all by itself: a row a reader pastes into
+// something else on its own (command output, an artifact, an image). Prose is
+// not one of these -- a paragraph, heading, list item, table or footnote joins
+// the run of text around it, and the run copies as ONE block.
+bool BlockIsOwnCopyUnit(BlockKind kind) {
+  switch (kind) {
+    case BlockKind::kTool:
+    case BlockKind::kArtifact:
+    case BlockKind::kImage:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The clipboard form of one block inside a message. List markers and task boxes
+// survive, so a copied answer is still the list the reader saw, and an artifact
+// row keeps the path it names.
+QString ClipboardBlockText(const MessageBlock& block) {
+  if (block.kind == BlockKind::kTool) {
+    // A tool row's copyable text is its output, not its name.
+    return block.detail;
+  }
+  QString text;
+  if (block.kind == BlockKind::kBullet) {
+    if (block.detail.startsWith(QStringLiteral("task:"))) {
+      text = block.detail == QStringLiteral("task:done")
+                 ? QStringLiteral("\u2611 ")
+                 : QStringLiteral("\u2610 ");
+    } else if (!block.detail.isEmpty()) {
+      text = block.detail + QLatin1Char(' ');
+    } else {
+      text = QStringLiteral("\u2022 ");
+    }
+  }
+  text += block.text;
+  if ((block.kind == BlockKind::kArtifact || block.kind == BlockKind::kImage) &&
+      !block.detail.isEmpty()) {
+    if (!text.trimmed().isEmpty()) {
+      text += QStringLiteral("\n\n");
+    }
+    text += block.detail;
+  }
+  return text;
+}
+
 }  // namespace
+
+void TranscriptWidget::BuildCopyUnits(LaidMessage* message) {
+  if (message == nullptr) {
+    return;
+  }
+  // A run of prose, or one self-contained row, becomes one unit whose chip
+  // rides at the top-right of its first line.
+  const auto flush = [message](std::size_t first, std::size_t last) {
+    QString text;
+    for (std::size_t i = first; i <= last && i < message->blocks.size(); ++i) {
+      const QString part = ClipboardBlockText(message->blocks[i].source);
+      if (part.trimmed().isEmpty()) {
+        continue;
+      }
+      if (!text.isEmpty()) {
+        text += QStringLiteral("\n\n");
+      }
+      text += part;
+    }
+    if (text.trimmed().isEmpty()) {
+      return;
+    }
+    LaidMessage::CopyUnit unit;
+    unit.first = first;
+    unit.last = last;
+    unit.text = text;
+    unit.rect = BlockCopyButtonRect(message->blocks[first]);
+    QRectF span = message->blocks[first].rect;
+    for (std::size_t i = first + 1; i <= last && i < message->blocks.size();
+         ++i) {
+      span = span.united(message->blocks[i].rect);
+    }
+    unit.span = span;
+    message->copy_units.push_back(std::move(unit));
+  };
+
+  std::size_t run_first = 0;
+  bool in_run = false;
+  for (std::size_t i = 0; i < message->blocks.size(); ++i) {
+    const BlockKind kind = message->blocks[i].source.kind;
+    const bool own = BlockIsOwnCopyUnit(kind);
+    // A card with its own header (code, quote) already carries a Copy chip, and
+    // a rule is decoration: both end the prose run without owning a unit.
+    const bool prose = !own && !HasCardHeader(kind) && kind != BlockKind::kRule;
+    if (prose) {
+      if (!in_run) {
+        run_first = i;
+        in_run = true;
+      }
+      continue;
+    }
+    if (in_run) {
+      flush(run_first, i - 1);
+      in_run = false;
+    }
+    if (own && HasCopyableBlockText(message->blocks[i].source)) {
+      flush(i, i);
+    }
+  }
+  if (in_run) {
+    flush(run_first, message->blocks.size() - 1);
+  }
+}
 
 void TranscriptWidget::PaintToolRow(QPainter& painter,
                                     const LaidBlock& block) const {
@@ -3700,6 +3844,11 @@ QRectF ChatView::MessageBodyRectForTest(int message_index) const {
   return transcript_ == nullptr
              ? QRectF()
              : transcript_->MessageBodyRectForTest(message_index);
+}
+
+QString ChatView::HoveredCopyUnitTextForTest() const {
+  return transcript_ == nullptr ? QString()
+                                : transcript_->HoveredCopyUnitTextForTest();
 }
 
 std::vector<QRectF> ChatView::SelectionRectsForTest() const {

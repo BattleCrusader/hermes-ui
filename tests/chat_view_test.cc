@@ -243,7 +243,7 @@ class ChatViewTest : public QObject {
   void consecutiveQuoteLinesRenderAsOneCard();
   void quoteCardGetsCodeStyleHeader();
   void codeCopyTargetCoversTheWholeLabel();
-  void everyGeneratedBlockOffersCopy();
+  void copyChipsStayOnPasteableUnits();
   void previewRoutesToSideRailHandler();
   void appearancePreferencesReshapeTranscript();
   void markdownParsesRichBlocksAndInlineSpans();
@@ -682,7 +682,7 @@ void ChatViewTest::codeCopyTargetCoversTheWholeLabel() {
            QStringLiteral("int answer = 42;"));
 }
 
-void ChatViewTest::everyGeneratedBlockOffersCopy() {
+void ChatViewTest::copyChipsStayOnPasteableUnits() {
   hermes::ui::Theme theme = hermes::ui::Theme::Light();
   hermes::ui::ChatView view(theme);
   view.resize(900, 900);
@@ -734,23 +734,29 @@ void ChatViewTest::everyGeneratedBlockOffersCopy() {
       copies.insert(target.name, target.rect);
     }
   }
-  QCOMPARE(copies.size(), 8);
-  for (const int index : {0, 1, 2, 4, 5, 6, 7, 8}) {
+  // A copy unit is the run of prose a reader would select as one block, or a
+  // self-contained row. Paragraph, heading and bullet are ONE unit here: the
+  // chip rides at the run's first line and copies all three. The quote card
+  // ends the run (it has its own header Copy), the table and footnote form the
+  // next run, and the artifact, tool and image rows are units of their own.
+  // The rule ends a run without owning a unit, and the code card keeps its
+  // header chip.
+  QCOMPARE(copies.size(), 5);
+  for (const int index : {0, 4, 6, 7, 8}) {
     QVERIFY2(copies.contains(QStringLiteral("chat:copyblock:0:%1").arg(index)),
-             qPrintable(QStringLiteral("missing block %1").arg(index)));
+             qPrintable(QStringLiteral("missing unit at block %1").arg(index)));
   }
-  QVERIFY(!copies.contains(QStringLiteral("chat:copyblock:0:9")));
-  // Quote and code-like blocks keep their header chip instead of a gutter
-  // duplicate.
-  QVERIFY(!copies.contains(QStringLiteral("chat:copyblock:0:3")));
-  QVERIFY(!copies.contains(QStringLiteral("chat:copyblock:0:10")));
+  for (const int index : {1, 2, 3, 5, 9, 10}) {
+    QVERIFY2(
+        !copies.contains(QStringLiteral("chat:copyblock:0:%1").arg(index)),
+        qPrintable(QStringLiteral("block %1 must not own a chip").arg(index)));
+  }
 
   const QMap<QString, QString> expected = {
-      {QStringLiteral("chat:copyblock:0:0"), QStringLiteral("plain paragraph")},
-      {QStringLiteral("chat:copyblock:0:1"), QStringLiteral("heading")},
-      {QStringLiteral("chat:copyblock:0:2"), QStringLiteral("bullet")},
-      {QStringLiteral("chat:copyblock:0:4"), QStringLiteral("| a | b |")},
-      {QStringLiteral("chat:copyblock:0:5"), QStringLiteral("footnote")},
+      {QStringLiteral("chat:copyblock:0:0"),
+       QStringLiteral("plain paragraph\n\nheading\n\n\u2022 bullet")},
+      {QStringLiteral("chat:copyblock:0:4"),
+       QStringLiteral("| a | b |\n\nfootnote")},
       {QStringLiteral("chat:copyblock:0:6"),
        QStringLiteral("Report\n\nartifacts/report.md")},
       {QStringLiteral("chat:copyblock:0:7"), QStringLiteral("$ make\nok")},
@@ -764,6 +770,53 @@ void ChatViewTest::everyGeneratedBlockOffersCopy() {
     QTest::qWait(10);
     QCOMPARE(QGuiApplication::clipboard()->text(), it.value());
   }
+
+  // Hovering ANY line of a run points at that one unit, so a reader in the
+  // fifth paragraph still sees the chip for the whole run rather than a chip
+  // per paragraph. A card (code) hands back nothing: its own header Copy owns
+  // that block.
+  const QString run_text =
+      QStringLiteral("plain paragraph\n\nheading\n\n\u2022 bullet");
+  const auto hover_at = [&view](const QPointF& point) {
+    QMouseEvent move(QEvent::MouseMove, point, point, Qt::NoButton,
+                     Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.widget(), &move);
+  };
+  const auto heading_rects =
+      view.BlockRectsForTest(hermes::ui::BlockKind::kHeading);
+  QCOMPARE(heading_rects.size(), std::size_t{1});
+  hover_at(heading_rects.front().first.center());
+  QCOMPARE(view.HoveredCopyUnitTextForTest(), run_text);
+  const auto bullet_rects =
+      view.BlockRectsForTest(hermes::ui::BlockKind::kBullet);
+  QCOMPARE(bullet_rects.size(), std::size_t{1});
+  hover_at(bullet_rects.front().first.center());
+  QCOMPARE(view.HoveredCopyUnitTextForTest(), run_text);
+  const auto footnote_rects =
+      view.BlockRectsForTest(hermes::ui::BlockKind::kFootnote);
+  QCOMPARE(footnote_rects.size(), std::size_t{1});
+  hover_at(footnote_rects.front().first.center());
+  QCOMPARE(view.HoveredCopyUnitTextForTest(),
+           QStringLiteral("| a | b |\n\nfootnote"));
+
+  // The whole reply is the copyable block for prose, and it keeps the shape a
+  // reader saw: bullets keep their markers instead of collapsing into lines.
+  QRectF message_copy;
+  for (const hermes::ui::ClickTarget& target : view.ClickTargets()) {
+    if (target.name == QStringLiteral("chat:copymsg:0")) {
+      message_copy = target.rect;
+    }
+  }
+  QVERIFY(!message_copy.isNull());
+  QGuiApplication::clipboard()->clear();
+  QTest::mouseClick(view.widget(), Qt::LeftButton, Qt::NoModifier,
+                    message_copy.center().toPoint());
+  QTest::qWait(10);
+  QCOMPARE(QGuiApplication::clipboard()->text(),
+           QStringLiteral("plain paragraph\n\nheading\n\n\u2022 bullet\n\n"
+                          "quote\n\n| a | b |\n\nfootnote\n\n"
+                          "Report\n\nartifacts/report.md\n\n$ make\nok\n\n"
+                          "Chart\n\nartifacts/chart.png\n\nint answer = 42;"));
 }
 
 void ChatViewTest::previewRoutesToSideRailHandler() {
