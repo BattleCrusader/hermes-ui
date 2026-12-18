@@ -42,6 +42,30 @@ jumps and generated-artifact versions), and a chat-header session search bar wit
 | 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale); marketplace themes and 68 subpages/pickers missing |
 | 8 | Parity audit | All routes, 307 REST paths, 26 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 146/307 paths seen, 161 gaps, 3 native-only); event and route rows still enforced by hand |
 
+## Status update — 2026-12-19 (a new chat uses the profile’s model)
+
+**New chats kept the previous chat’s model and provider, because the composer
+trusted a local pin and never read the route `session.create` actually
+returned. A blank session has no `/api/sessions` row yet, so the 10 s refresh
+could not correct it.**
+
+- [x] `ProfileWorker::NewSessionInDir` now carries a model pin into
+      `session.create` only when the pin has no session behind it
+      (`CarryFreshChatModelPin`): a pick made in the fresh-chat composer rides
+      into the new chat, while a pin left on the chat being left is that
+      chat’s per-session override and is dropped. The composer row is reset to
+      the profile’s provider/model while the create is in flight.
+- [x] The `session.create` result now parses `result.info` through
+      `ParseSessionModelInfo` (`model`, `provider`, `reasoning_effort`). The
+      backend’s answer is authoritative: a differing model/provider clears the
+      local pin, and the placeholder row plus `state_.model/provider/
+      reasoning_effort` take the created route (falling back to the pin and
+      then the profile default).
+- [x] `newSessionModelComesFromCreateInfo` covers trimmed/untrimmed create info,
+      the empty object, all `CarryFreshChatModelPin` cases and
+      `BuildSessionCreateParams` forwarding `model`/`provider`. Full native
+      suite **10/10 passed** (protocol 26, settings 42).
+
 ## Status update — 2026-12-15 (a reply's prose copies as one block)
 
 **A run of prose is ONE copyable block. The chip rides at the run's first line

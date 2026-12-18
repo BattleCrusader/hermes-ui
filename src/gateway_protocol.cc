@@ -56,6 +56,20 @@ QJsonObject BuildSessionCreateParams(const QString& profile,
   return params;
 }
 
+SessionModelPick ParseSessionModelInfo(const QJsonObject& info) {
+  SessionModelPick pick;
+  pick.model = info.value(QStringLiteral("model")).toString().trimmed();
+  pick.provider = info.value(QStringLiteral("provider")).toString().trimmed();
+  pick.reasoning_effort =
+      info.value(QStringLiteral("reasoning_effort")).toString().trimmed();
+  return pick;
+}
+
+bool CarryFreshChatModelPin(const QString& pinned_session_id,
+                            const QString& pinned_model) {
+  return pinned_session_id.isEmpty() && !pinned_model.isEmpty();
+}
+
 QJsonObject BuildSessionMutateParams(const QString& session_id,
                                      const QString& request_id,
                                      int expected_revision,

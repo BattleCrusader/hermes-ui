@@ -47,6 +47,7 @@ class GatewayProtocolTest : public QObject {
   void reviewAndAgentPrintText();
   void toolProgressLabels();
   void sessionCreateCarriesRequestIdAndCwd();
+  void newSessionModelComesFromCreateInfo();
   void sessionMutateCarriesFencingFields();
   void sidebarPatchMapsOntoClosedOperations();
   void replayAndReceiptParamsCarryWatermarks();
@@ -251,6 +252,41 @@ void GatewayProtocolTest::sessionCreateCarriesRequestIdAndCwd() {
                                     QStringLiteral("key-4"),
                                     QStringLiteral("  "))
                .contains(QStringLiteral("cwd")));
+}
+
+void GatewayProtocolTest::newSessionModelComesFromCreateInfo() {
+  // `session.create` returns the same `info` projection as `session.info`.
+  // A blank chat has no /api/sessions row yet, so this is the only answer that
+  // says which route the new session runs (profile default, or fresh pick).
+  const QJsonObject info{
+      {QStringLiteral("model"), QStringLiteral(" deepseek-chat ")},
+      {QStringLiteral("provider"), QStringLiteral(" deepseek ")},
+      {QStringLiteral("reasoning_effort"), QStringLiteral("high")}};
+  const SessionModelPick pick = ParseSessionModelInfo(info);
+  QCOMPARE(pick.model, QStringLiteral("deepseek-chat"));
+  QCOMPARE(pick.provider, QStringLiteral("deepseek"));
+  QCOMPARE(pick.reasoning_effort, QStringLiteral("high"));
+  const SessionModelPick empty = ParseSessionModelInfo(QJsonObject());
+  QVERIFY(empty.model.isEmpty());
+  QVERIFY(empty.provider.isEmpty());
+  QVERIFY(empty.reasoning_effort.isEmpty());
+
+  // Only a pick made on a chat that does not exist yet rides into the create.
+  // A pin left on the previously selected chat is that chat's override.
+  QVERIFY(CarryFreshChatModelPin(QString(), QStringLiteral("model-a")));
+  QVERIFY(!CarryFreshChatModelPin(QStringLiteral("s1"),
+                                  QStringLiteral("model-a")));
+  QVERIFY(!CarryFreshChatModelPin(QString(), QString()));
+  QVERIFY(!CarryFreshChatModelPin(QStringLiteral("s1"), QString()));
+
+  const QJsonObject created = BuildSessionCreateParams(
+      QStringLiteral("work"), QStringLiteral("key-5"),
+      QStringLiteral("/Users/me/code/project"), QStringLiteral("deepseek"),
+      QStringLiteral("deepseek-chat"));
+  QCOMPARE(created.value(QStringLiteral("model")).toString(),
+           QStringLiteral("deepseek-chat"));
+  QCOMPARE(created.value(QStringLiteral("provider")).toString(),
+           QStringLiteral("deepseek"));
 }
 
 void GatewayProtocolTest::sessionMutateCarriesFencingFields() {

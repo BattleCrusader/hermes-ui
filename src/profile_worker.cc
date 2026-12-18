@@ -1271,12 +1271,27 @@ void ProfileWorker::NewSessionInDir(const QString& cwd,
   // A model picked in the fresh-chat composer has no session to be applied to
   // yet, and the create is the only request that can carry it: without it the
   // first turn runs on the profile default while the composer shows the pick.
+  // Only a pick with no session behind it is fresh: a pin left on the chat the
+  // reader is leaving is that chat's override, not the new chat's.
   QString pinned_provider;
   QString pinned_model;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    pinned_provider = pinned_provider_;
-    pinned_model = pinned_model_;
+    if (CarryFreshChatModelPin(pinned_session_id_, pinned_model_)) {
+      pinned_provider = pinned_provider_;
+      pinned_model = pinned_model_;
+    } else {
+      pinned_session_id_.clear();
+      pinned_provider_.clear();
+      pinned_model_.clear();
+      // Show the profile default while the create is in flight instead of
+      // leaving the previous chat's model on the composer chip.
+      state_.provider = profile_provider_;
+      state_.model = profile_model_;
+      state_.reasoning_effort = QStringLiteral("medium");
+    }
+    state_.status_text = QStringLiteral("creating session");
+    PublishLocked();
   }
   pending_create_id_ =
       socket_->CreateSession(QString(), cwd, pinned_provider, pinned_model);
@@ -1287,9 +1302,6 @@ void ProfileWorker::NewSessionInDir(const QString& cwd,
     PublishError(QStringLiteral("Could not request a new session"));
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  state_.status_text = QStringLiteral("creating session");
-  PublishLocked();
 }
 
 void ProfileWorker::NoteStopRequested(const QString& session_id) {
@@ -5472,6 +5484,8 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       PublishError(QStringLiteral("Gateway created no session id"));
       return;
     }
+    const SessionModelPick create_model =
+        ParseSessionModelInfo(result.value(QStringLiteral("info")).toObject());
     {
       std::lock_guard<std::mutex> lock(mutex_);
       state_.selected_session_id = session_id;
@@ -5481,6 +5495,38 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       if (pinned_session_id_.isEmpty() && !pinned_model_.isEmpty()) {
         pinned_session_id_ = session_id;
       }
+      // `session.create` returns the route the chat actually runs (the profile
+      // default, or the fresh-chat pick it carried). A blank session has no
+      // /api/sessions row yet, so without this the composer kept whatever
+      // model the previous chat showed -- including a per-session override.
+      if (!create_model.model.isEmpty() &&
+          (!pinned_model_.isEmpty() &&
+           (create_model.model != pinned_model_ ||
+            (!create_model.provider.isEmpty() &&
+             !pinned_provider_.isEmpty() &&
+             create_model.provider != pinned_provider_)))) {
+        // The backend did not echo the local pick; its answer is authoritative.
+        pinned_session_id_.clear();
+        pinned_provider_.clear();
+        pinned_model_.clear();
+      }
+      if (!create_model.model.isEmpty()) {
+        state_.model = create_model.model;
+      } else if (!pinned_model_.isEmpty()) {
+        state_.model = pinned_model_;
+      } else if (!profile_model_.isEmpty()) {
+        state_.model = profile_model_;
+      }
+      if (!create_model.provider.isEmpty()) {
+        state_.provider = create_model.provider;
+      } else if (!pinned_model_.isEmpty()) {
+        state_.provider = pinned_provider_;
+      } else if (!profile_provider_.isEmpty()) {
+        state_.provider = profile_provider_;
+      }
+      state_.reasoning_effort = create_model.reasoning_effort.isEmpty()
+                                    ? QStringLiteral("medium")
+                                    : create_model.reasoning_effort;
       state_.messages.clear();
       state_.composer_history.clear();
       state_.todos.clear();
@@ -5521,6 +5567,8 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       placeholder.project_id = project_id;
       placeholder.cwd = cwd;
       placeholder.model = state_.model;
+      placeholder.provider = state_.provider;
+      placeholder.reasoning_effort = state_.reasoning_effort;
       placeholder.started_at_secs = QDateTime::currentSecsSinceEpoch();
       placeholder.last_active_secs = placeholder.started_at_secs;
       state_.sessions.insert(state_.sessions.begin(), std::move(placeholder));

@@ -30,6 +30,24 @@ QJsonObject BuildSessionCreateParams(const QString& profile,
                                      const QString& provider = QString(),
                                      const QString& model = QString());
 
+// The route a freshly created chat actually runs. `session.create` returns the
+// same `info` projection as `session.info`; its `model`/`provider` is the
+// profile default unless the create carried a fresh-chat pick. A blank session
+// has no `/api/sessions` row yet, so the composer has no other source for it.
+struct SessionModelPick {
+  QString provider;
+  QString model;
+  QString reasoning_effort;
+};
+
+SessionModelPick ParseSessionModelInfo(const QJsonObject& info);
+
+// A model picked in the composer before the chat existed belongs to that fresh
+// chat only. A pin left on the previously selected chat is that chat's
+// override and must not ride into a new session.
+bool CarryFreshChatModelPin(const QString& pinned_session_id,
+                            const QString& pinned_model);
+
 // Revision/generation-fenced canonical mutation.
 QJsonObject BuildSessionMutateParams(const QString& session_id,
                                      const QString& request_id,
