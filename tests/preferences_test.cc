@@ -1920,15 +1920,35 @@ void PreferencesTest::rightRailBrowsesGeneratedArtifactVersions() {
   QCOMPARE(static_cast<int>(records[0].versions.size()), 3);
   QVERIFY(records[0].versions.back().content.contains(QStringLiteral("third")));
 
-  const auto artifacts = hermes::ui::CollectSessionArtifacts(snapshot.messages);
+  const auto artifacts = hermes::ui::CollectSessionArtifacts(
+      snapshot.messages, QStringLiteral("s1"));
   QCOMPARE(static_cast<int>(artifacts.size()), 1);
   QVERIFY(artifacts[0].generated);
   QCOMPARE(artifacts[0].version_index, 2);
+  QCOMPARE(artifacts[0].session_id, QStringLiteral("s1"));
+  QVERIFY(artifacts[0].id.startsWith(QStringLiteral("s1:")));
+
+  // Generated outputs bind to the selected session's project. The sidebar
+  // scope can stay All projects; the resolver maps the project id to the same
+  // label/root the Artifacts page uses.
+  hermes::ui::SessionSummary session_row;
+  session_row.id = QStringLiteral("s1");
+  session_row.project_id = QStringLiteral("proj-a");
+  snapshot.sessions.push_back(session_row);
 
   hermes::ui::Theme theme = hermes::ui::Theme::Light();
   hermes::ui::RightRail rail(theme);
   rail.resize(286, 640);
   rail.show();
+  rail.SetProjectBindingResolver(
+      [](const QString& project_id, QString* label, QString* root) {
+        if (project_id != QStringLiteral("proj-a")) {
+          return false;
+        }
+        *label = QStringLiteral("Demo project");
+        *root = QStringLiteral("/tmp/demo-project");
+        return true;
+      });
   rail.SetSnapshot(snapshot);
   QVERIFY(ExpandRailSection(rail, QStringLiteral("artifacts")));
 
@@ -1937,6 +1957,10 @@ void PreferencesTest::rightRailBrowsesGeneratedArtifactVersions() {
       [&opened_value](const hermes::ui::SessionArtifact& artifact) {
         opened_value = artifact.value;
       };
+  QString opened_project;
+  rail.on_artifact_project_open = [&opened_project](const QString& id) {
+    opened_project = id;
+  };
   hermes::ui::SessionArtifact saved;
   QString saved_name;
   rail.on_artifact_save = [&saved, &saved_name](
@@ -1990,11 +2014,23 @@ void PreferencesTest::rightRailBrowsesGeneratedArtifactVersions() {
   QVERIFY(QGuiApplication::clipboard()->text().contains(
       QStringLiteral("third version")));
 
+  auto* project = rail.findChild<QPushButton*>(
+      QStringLiteral("rightRailArtifactProject"));
+  QVERIFY(project != nullptr);
+  QVERIFY(project->isVisible());
+  QVERIFY(project->text().contains(QStringLiteral("Demo project")));
+  project->click();
+  QCOMPARE(opened_project, QStringLiteral("proj-a"));
+
   auto* save = rail.findChild<QPushButton*>(
       QStringLiteral("rightRailArtifactPreviewSave"));
   QVERIFY(save != nullptr);
   save->click();
   QCOMPARE(saved_name, QStringLiteral("dashboard.py"));
+  QCOMPARE(saved.project_id, QStringLiteral("proj-a"));
+  QCOMPARE(saved.project_label, QStringLiteral("Demo project"));
+  QCOMPARE(saved.project_root, QStringLiteral("/tmp/demo-project"));
+  QCOMPARE(saved.session_id, QStringLiteral("s1"));
   QCOMPARE(static_cast<int>(saved.versions.size()), 3);
   QCOMPARE(saved.version_index, 2);
 }

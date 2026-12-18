@@ -531,6 +531,47 @@ void MainWindow::BuildUi() {
         supervisor_.InterruptSubagent(supervisor_.active_index(), session_id,
                                       subagent_id, std::move(done));
       };
+  right_rail_->SetProjectBindingResolver([this](const QString& project_id,
+                                                QString* label, QString* root) {
+    if (project_id.isEmpty() || project_id == AllProjectsId() ||
+        project_id == QStringLiteral("__no_project__")) {
+      return false;
+    }
+    const QString project_root =
+        ProjectWorkingDirectory(project_state_, project_id);
+    if (project_root.isEmpty()) {
+      return false;
+    }
+    QString project_label;
+    const auto node = std::find_if(
+        project_state_.tree.begin(), project_state_.tree.end(),
+        [&project_id](const ProjectNode& row) { return row.id == project_id; });
+    if (node != project_state_.tree.end() && !node->label.isEmpty()) {
+      project_label = node->label;
+    } else {
+      const auto project = std::find_if(
+          project_state_.projects.begin(), project_state_.projects.end(),
+          [&project_id](const ProjectInfo& row) { return row.id == project_id; });
+      if (project != project_state_.projects.end()) {
+        project_label = project->name;
+      }
+    }
+    if (label != nullptr) {
+      *label = project_label;
+    }
+    if (root != nullptr) {
+      *root = project_root;
+    }
+    return true;
+  });
+  right_rail_->on_artifact_project_open = [this](const QString& project_id) {
+    if (project_id.isEmpty() || project_id == AllProjectsId() ||
+        project_id == QStringLiteral("__no_project__")) {
+      return;
+    }
+    SetProjectScope(project_id, /*ensure_session=*/false);
+    ShowWorkspacePage(QStringLiteral("artifacts"));
+  };
   right_rail_->on_artifact_open = [this](const SessionArtifact& artifact) {
     status_bar_->ShowTransient(
         QStringLiteral("Output: %1").arg(artifact.value));
@@ -538,9 +579,12 @@ void MainWindow::BuildUi() {
   };
   right_rail_->on_artifact_save = [this](const SessionArtifact& artifact,
                                          const QString& suggested_name) {
-    const QString path =
-        QFileDialog::getSaveFileName(this, QStringLiteral("Save artifact"),
-                                     QDir::home().filePath(suggested_name));
+    const QString directory = artifact.project_root.isEmpty()
+                                  ? QDir::homePath()
+                                  : artifact.project_root;
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Save artifact"),
+        QDir(directory).filePath(suggested_name));
     if (path.isEmpty() || artifact.versions.empty()) {
       return;
     }

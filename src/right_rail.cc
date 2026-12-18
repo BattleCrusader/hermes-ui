@@ -738,6 +738,9 @@ QString ArtifactRenderSignature(const std::vector<SessionArtifact>& artifacts,
     AppendSignatureField(&signature, artifact.language);
     AppendSignatureField(&signature, artifact.generated ? QStringLiteral("1")
                                                         : QStringLiteral("0"));
+    AppendSignatureField(&signature, artifact.project_id);
+    AppendSignatureField(&signature, artifact.project_label);
+    AppendSignatureField(&signature, artifact.project_root);
     AppendSignatureField(&signature, QString::number(artifact.version_index));
     AppendSignatureField(&signature, QString::number(artifact.versions.size()));
     for (const ArtifactVersion& version : artifact.versions) {
@@ -887,10 +890,10 @@ QString CompactUsageTokens(qint64 value) {
 }
 
 std::vector<SessionArtifact> CollectSessionArtifacts(
-    const std::vector<ChatMessage>& messages) {
+    const std::vector<ChatMessage>& messages, const QString& session_id) {
   std::vector<SessionArtifact> artifacts;
   const std::vector<ArtifactRecord> generated =
-      CollectGeneratedArtifacts(messages, QString());
+      CollectGeneratedArtifacts(messages, session_id);
   for (const ArtifactRecord& record : generated) {
     SessionArtifact artifact;
     artifact.id = record.id;
@@ -901,6 +904,7 @@ std::vector<SessionArtifact> CollectSessionArtifacts(
     artifact.versions = record.versions;
     artifact.version_index =
         std::max(0, static_cast<int>(record.versions.size()) - 1);
+    artifact.session_id = record.session_id;
     artifacts.push_back(std::move(artifact));
   }
 
@@ -923,6 +927,7 @@ std::vector<SessionArtifact> CollectSessionArtifacts(
       artifact.kind = block->kind == BlockKind::kImage
                           ? QStringLiteral("image")
                           : QStringLiteral("artifact");
+      artifact.session_id = session_id;
       artifact.label = block->text.trimmed();
       if (artifact.label.isEmpty()) {
         artifact.label = block->language.trimmed();
@@ -1633,6 +1638,11 @@ RightRail::RightRail(const Theme& theme, QWidget* parent)
   artifact_preview_title_->setObjectName(
       QStringLiteral("rightRailArtifactPreviewTitle"));
   preview_layout->addWidget(artifact_preview_title_);
+  artifact_preview_project_ =
+      PreviewAction(artifact_preview_, QStringLiteral("Project"),
+                    QStringLiteral("rightRailArtifactProject"));
+  preview_layout->addWidget(artifact_preview_project_, 0, Qt::AlignLeft);
+  artifact_preview_project_->hide();
 
   auto* version_row = new QWidget(artifact_preview_);
   version_row->setObjectName(QStringLiteral("rightRailArtifactVersionRow"));
@@ -1731,6 +1741,13 @@ RightRail::RightRail(const Theme& theme, QWidget* parent)
           }
         });
       });
+  QObject::connect(artifact_preview_project_, &QPushButton::clicked,
+                   artifact_preview_project_, [this]() {
+                     if (on_artifact_project_open &&
+                         !preview_artifact_.project_id.isEmpty()) {
+                       on_artifact_project_open(preview_artifact_.project_id);
+                     }
+                   });
   QObject::connect(
       artifact_preview_save_, &QPushButton::clicked, artifact_preview_save_,
       [this]() {
@@ -4076,8 +4093,50 @@ void RightRail::RebuildArtifacts(const ProfileSnapshot& snapshot) {
       artifact_preview_document_ != nullptr
           ? artifact_preview_document_->verticalScrollBar()->value()
           : 0;
-  const std::vector<SessionArtifact> artifacts =
-      CollectSessionArtifacts(snapshot.messages);
+  std::vector<SessionArtifact> artifacts =
+      CollectSessionArtifacts(snapshot.messages, snapshot.selected_session_id);
+  QString bound_project_id;
+  QString bound_project_label;
+  QString bound_project_root;
+  for (const SessionSummary& row : snapshot.sessions) {
+    if (row.id == snapshot.selected_session_id) {
+      bound_project_id = row.project_id;
+      break;
+    }
+  }
+  if (!bound_project_id.isEmpty() &&
+      bound_project_id != QStringLiteral("__no_project__") &&
+      bound_project_id != AllProjectsId()) {
+    bound_project_label = bound_project_id;
+    bound_project_root = project_root_;
+    if (project_binding_resolver_) {
+      QString label;
+      QString root;
+      if (project_binding_resolver_(bound_project_id, &label, &root)) {
+        if (!label.isEmpty()) {
+          bound_project_label = label;
+        }
+        if (!root.isEmpty()) {
+          bound_project_root = root;
+        }
+      }
+    }
+  } else if (bound_project_id.isEmpty() && !project_id_.isEmpty() &&
+             project_id_ != QStringLiteral("__no_project__") &&
+             project_id_ != AllProjectsId()) {
+    // A brand-new chat has no persisted row yet; fall back to the sidebar's
+    // project scope so its outputs still bind to the workspace it started in.
+    bound_project_id = project_id_;
+    bound_project_label = project_label_;
+    bound_project_root = project_root_;
+  } else {
+    bound_project_id.clear();
+  }
+  for (SessionArtifact& artifact : artifacts) {
+    artifact.project_id = bound_project_id;
+    artifact.project_label = bound_project_label;
+    artifact.project_root = bound_project_root;
+  }
   const QString render_signature = ArtifactRenderSignature(artifacts, snapshot);
   if (artifacts_rendered_ && render_signature == artifact_render_signature_) {
     return;
@@ -4116,6 +4175,7 @@ void RightRail::RebuildArtifacts(const ProfileSnapshot& snapshot) {
                                            preview_artifact_.versions.size()) -
                                            1));
     artifact_preview_title_->setText(preview_artifact_.label);
+    SyncArtifactProjectAction();
     RenderArtifactPreview();
   }
   for (std::size_t index = 0; index < artifacts.size(); ++index) {
@@ -4177,6 +4237,9 @@ void RightRail::CloseArtifactPreview() {
   if (artifact_preview_ == nullptr) {
     return;
   }
+  if (artifact_preview_project_ != nullptr) {
+    artifact_preview_project_->hide();
+  }
   artifact_preview_->hide();
   if (artifact_preview_body_ != nullptr) {
     artifact_preview_body_->setPixmap(QPixmap());
@@ -4191,6 +4254,31 @@ void RightRail::CloseArtifactPreview() {
   }
 }
 
+void RightRail::SetProjectBindingResolver(ProjectBindingResolver resolver) {
+  project_binding_resolver_ = std::move(resolver);
+}
+
+void RightRail::SyncArtifactProjectAction() {
+  if (artifact_preview_project_ == nullptr) {
+    return;
+  }
+  const bool bound = !preview_artifact_.project_id.isEmpty();
+  artifact_preview_project_->setVisible(bound);
+  if (!bound) {
+    return;
+  }
+  const QString label = preview_artifact_.project_label.isEmpty()
+                            ? preview_artifact_.project_id
+                            : preview_artifact_.project_label;
+  artifact_preview_project_->setText(
+      QStringLiteral("Project · %1").arg(label));
+  artifact_preview_project_->setToolTip(
+      preview_artifact_.project_root.isEmpty()
+          ? QStringLiteral("Open %1 artifacts").arg(label)
+          : QStringLiteral("Open %1 artifacts · %2")
+                .arg(label, preview_artifact_.project_root));
+}
+
 void RightRail::ShowArtifactPreview(const SessionArtifact& artifact) {
   preview_artifact_ = artifact;
   preview_transient_ = false;
@@ -4202,6 +4290,7 @@ void RightRail::ShowArtifactPreview(const SessionArtifact& artifact) {
   artifact_preview_svg_->hide();
   artifact_preview_title_->setText(
       artifact.label.isEmpty() ? QStringLiteral("Artifact") : artifact.label);
+  SyncArtifactProjectAction();
 
   const bool has_versions = artifact.versions.size() > 1;
   artifact_version_prev_->setVisible(has_versions);

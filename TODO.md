@@ -32,7 +32,7 @@ not enough; only then is the row removed.
 | 1 | Settings data pages | About, Sessions, Notifications, Keybinds | **done** — notifications now delivers OS alerts with per-kind policy and a live test |
 | 2 | Providers, keys, vault, gateway | Provider accounts, API keys, custom endpoints, `/api/env`, credential vault, web access | **done** |
 | 3 | Plugins, billing, updates | Plugin inventory, billing/plans, managed updates | **partial** — list + rescan + hub enable/disable/update/remove + lazy catalog install + manifest `settings_schema` forms + separate name/description search and 10/20/30/50/100-row paging for installed and catalog lists; billing/plans and plugin deep-link pages missing |
-| 4 | Cron, artifacts, capabilities | Cron jobs/runs/actions; artifact browser/preview; skills/toolsets/MCP | **partial** — cron jobs + runs + blueprints + delivery targets + create/edit, with wrapped 80%-width cards and an icon action row per task; artifacts browse/edit/save/mkdir/delete/upload/download/image preview, file browser rooted at the scoped project (home when unscoped) with refresh-safe list/preview scroll and docs-style Markdown preview; capability inventory + MCP add/test/toggle/OAuth/catalog/raw edit + skill enable/lock/edit/new + hub sources/search/preview/scan/install/update/uninstall + per-toolset provider/env/model config; connector accounts (rename/remove), tools (cached/refresh), catalog browse, list/connect + operation polling; generated HTML/SVG/code artifact browser with version history, copy/save and source toggle; generated artifact project binding missing |
+| 4 | Cron, artifacts, capabilities | Cron jobs/runs/actions; artifact browser/preview; skills/toolsets/MCP | **partial** — cron jobs + runs + blueprints + delivery targets + create/edit, with wrapped 80%-width cards and an icon action row per task; artifacts browse/edit/save/mkdir/delete/upload/download/image preview, file browser rooted at the scoped project (home when unscoped) with refresh-safe list/preview scroll and docs-style Markdown preview; capability inventory + MCP add/test/toggle/OAuth/catalog/raw edit + skill enable/lock/edit/new + hub sources/search/preview/scan/install/update/uninstall + per-toolset provider/env/model config; connector accounts (rename/remove), tools (cached/refresh), catalog browse, list/connect + operation polling; generated HTML/SVG/code artifact browser with version history, copy/save and source toggle; generated artifacts bind to the selected session’s project (preview project chip opens that project’s Artifacts page, Save defaults to its root) |
 | 5 | Chat parity | Full markdown, attachments/images, inline cards, message actions, session import/export | **partial** — full markdown (headings/lists/tasks/quotes/rules/tables/links/images/diff/math/mermaid/artifacts/footnotes/citations), reasoning blocks, attachment chips/thumbnails/clipboard paste/overflow drawer/removal/drag-drop, prompt history with view/edit/delete for queued and steered entries plus background side tasks (running/completed output, Run again, dismiss) and backend pending-admission edit/replace/cancel/steer plus ACK-gated “Inject now” into the live turn, context meter, `@` path completion, queue/steer, file dictation and gateway live-voice input, session export/import, edit/regenerate, the desktop hover action row on every message item (assistant: duration/branch/copy/copy-full/read-aloud/refresh/react; user: branch/copy/copy-full/read-aloud/edit/react; system/tool-only: copy/copy-full), right-click branch/rewind/react/delete, read-aloud, inline transcript cards, client-side prompt pinning, profile-scoped projects (backend-derived membership, sidebar scope filter, project-entry session selection/blank-chat creation, create/edit/delete, folder mutators, project cwd for new chats), right rail Project/Git/Terminal + Context/Agents/Todo/Timeline/Outputs accordion (collapsible/resizable shell splitter, project file tree with themed Markdown/HTML/image/code preview, one collapsible
 Git card per project repository with independent status, per-file
 stage/unstage, a `.gitignore` editor, a staged-only commit path, a textual
@@ -41,6 +41,31 @@ jumps and generated-artifact versions), and a chat-header session search bar wit
 | 6 | Platform surfaces | Agents/teams, messaging onboarding, webhooks, voice, browser/computer use, HUD/pets/starmap, multi-window, quick entry | **partial** — messaging inventory/toggles/test + Telegram and WhatsApp QR onboarding, Bots, Webhooks, event-driven agents panel with steer/stop/handoff, read-aloud TTS with output-device selection, gateway live microphone input, starmap, quick entry, computer-use diagnostics/grant, terminal-backend picker, desktop-pet overlay, a detachable chat window, and browser/CDP automation (`browser.manage` discovery plus a native CDP client for screenshots and coordinate input, with real-profile consent); GPT-Live/WebRTC voice sessions, floating HUD/wake indicator and the remaining multi-window panes still missing |
 | 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale); marketplace themes and 68 subpages/pickers missing |
 | 8 | Parity audit | All routes, 307 REST paths, 26 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 146/307 paths seen, 161 gaps, 3 native-only); event and route rows still enforced by hand |
+
+## Status update — 2026-12-19 (generated artifacts bind to their session’s project)
+
+**Generated outputs were project-less: their ids ignored the session and Save
+always suggested the home directory, even for a chat inside a project.**
+
+- [x] `CollectSessionArtifacts(messages, session_id)` forwards the session id
+      into `CollectGeneratedArtifacts`, so generated ids are
+      `<session>:<slug>` and each artifact carries `session_id`. Non-generated
+      file/image rows carry the selected session id too.
+- [x] `RightRail` resolves the selected session’s `project_id` through
+      `ProjectsState` (`SetProjectBindingResolver`, wired in `MainWindow` to
+      `ProjectWorkingDirectory` and the project’s label) and stamps
+      `project_id/project_label/project_root` onto its artifacts. Blank chats
+      fall back to the sidebar project scope; `All projects` and
+      `__no_project__` stay unbound. The project fields are part of
+      `ArtifactRenderSignature`, so scope changes re-render.
+- [x] The artifact preview shows a `Project · <label>` chip
+      (`rightRailArtifactProject`, tooltip includes the root) only when bound;
+      clicking calls `on_artifact_project_open`, which sets project scope and
+      opens the scoped Artifacts page. Save defaults its dialog to the bound
+      `project_root`.
+- [x] `rightRailBrowsesGeneratedArtifactVersions` now asserts the session id,
+      project button visibility/text/click and the saved artifact’s project
+      fields. Full native suite **10/10 passed** (protocol 26, settings 42).
 
 ## Status update — 2026-12-19 (a new chat uses the profile’s model)
 
@@ -3545,8 +3570,10 @@ than guessed. Nothing below is claimed as ported.
       (`/api/fs/write-text`), mkdir/delete, upload/download
       (`/api/files/upload-stream`, `/api/fs/download`), git root and image/pdf
       preview (`/api/fs/read-data-url`) land. The right rail also detects and
-      versions generated HTML/SVG/code artifacts. Still missing: project
-      binding and a gateway `/api/artifacts` list.
+      versions generated HTML/SVG/code artifacts, and those artifacts bind to
+      the selected session’s project (Save defaults to the project root; the
+      preview’s project chip opens the scoped Artifacts page). Still missing: a
+      gateway `/api/artifacts` list.
 - [x] Cron: jobs/runs/blueprints, delivery targets, create and sparse edit
       (`PUT /api/cron/jobs/{id}` with `{"updates": …}`), plus pause/resume/run/
       delete.
@@ -3593,8 +3620,7 @@ than guessed. Nothing below is claimed as ported.
       Outputs sections plus Project/Git/Terminal, with a themed project
       preview and PTY-backed shell; the generated HTML/SVG/code artifacts open
       in a versioned browser with copy/save/browser/source actions. Global
-      session search moved to the chat header with context completion; project
-      binding for generated artifacts remains.
+      session search moved to the chat header with context completion.
 - [~] Multi-window: a detachable chat window (`Ctrl+Shift+N`) reuses the
       active session, transcript actions and composer under one Supervisor.
       Settings/preview/terminal/artifact windows, per-window state and routing

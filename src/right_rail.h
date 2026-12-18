@@ -48,10 +48,17 @@ struct SessionArtifact {
   bool generated = false;
   int version_index = 0;
   std::vector<ArtifactVersion> versions;
+  // The selected session's project binding. Generated artifacts inherit it so
+  // Save… lands in that project and the preview can open its scoped page.
+  QString session_id;
+  QString project_id;
+  QString project_label;
+  QString project_root;
 };
 
 std::vector<SessionArtifact> CollectSessionArtifacts(
-    const std::vector<ChatMessage>& messages);
+    const std::vector<ChatMessage>& messages,
+    const QString& session_id = QString());
 QString CompactUsageTokens(qint64 value);
 
 // One user prompt in the transcript's timeline. The gateway's
@@ -91,6 +98,13 @@ class RightRail : public QWidget {
   void SetProjectContext(const QString& project_id, const QString& label,
                          const QString& root,
                          const std::vector<ProjectRepoInfo>& repositories = {});
+  // The rail has no ProjectsState. Resolve a session's project id to the same
+  // label/root the sidebar and Artifacts page use so generated artifacts bind
+  // to the chat's project even while the sidebar scope is All projects.
+  using ProjectBindingResolver =
+      std::function<bool(const QString& project_id, QString* label,
+                         QString* root)>;
+  void SetProjectBindingResolver(ProjectBindingResolver resolver);
   void SetVisibleForTest(bool visible) { setVisible(visible); }
   // Accordion sections replace the old tab strip. Expanding is idempotent and
   // scrolls the section into view; the collapsed bar uses the same path.
@@ -106,6 +120,8 @@ class RightRail : public QWidget {
   std::function<void(const SessionArtifact& artifact,
                      const QString& suggested_name)>
       on_artifact_save;
+  // The preview's project chip opens the project's scoped Artifacts page.
+  std::function<void(const QString& project_id)> on_artifact_project_open;
   std::function<void(qint64 row_id)> on_timeline_open;
   // Commit-message generation goes through the gateway's stateless one-shot
   // LLM path. The shell owns the RPC because the rail has no Supervisor.
@@ -141,6 +157,7 @@ class RightRail : public QWidget {
   void ShowArtifactPreview(const SessionArtifact& artifact);
   void ShowArtifactVersion(int index);
   void RenderArtifactPreview();
+  void SyncArtifactProjectAction();
   void CloseArtifactPreview();
   void SyncProjectViews();
   void RebuildGitRepositories(const std::vector<ProjectRepoInfo>& repositories);
@@ -277,6 +294,7 @@ class RightRail : public QWidget {
   QString project_id_;
   QString project_label_;
   QString project_root_;
+  ProjectBindingResolver project_binding_resolver_;
   std::vector<ProjectRepoInfo> project_repositories_;
   quint64 git_repository_serial_ = 0;
   bool collapsed_ = false;
@@ -316,6 +334,7 @@ class RightRail : public QWidget {
   QPushButton* artifact_version_prev_ = nullptr;
   QLabel* artifact_version_label_ = nullptr;
   QPushButton* artifact_version_next_ = nullptr;
+  QPushButton* artifact_preview_project_ = nullptr;
   QPushButton* artifact_preview_copy_ = nullptr;
   QPushButton* artifact_preview_save_ = nullptr;
   QPushButton* artifact_preview_source_ = nullptr;
