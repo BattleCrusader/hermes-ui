@@ -4815,9 +4815,7 @@ void SettingsViewTest::delegationEditsModelFallbacksAndProfileRoutes() {
   // current values selectable.
   hermes::ui::SettingsView model_view(theme);
   QJsonObject model_saved;
-  model_view.on_save = [&](const QJsonObject& patch) {
-    model_saved = patch;
-  };
+  model_view.on_save = [&](const QJsonObject& patch) { model_saved = patch; };
   model_view.show();
   hermes::ui::ProfileSnapshot model_snapshot = Snapshot();
   model_snapshot.name = QStringLiteral("default");

@@ -103,8 +103,7 @@ QString EncodeProjectOrderIds(const QStringList& ids) {
   for (const QString& id : ids) {
     array.push_back(id);
   }
-  return QString::fromUtf8(
-      QJsonDocument(array).toJson(QJsonDocument::Compact));
+  return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
 }
 
 QStringList DecodeProjectOrderIds(const QString& encoded) {
@@ -528,8 +527,8 @@ void MainWindow::BuildUi() {
         QJsonObject{{QStringLiteral("model"),
                      QJsonObject{{QStringLiteral("default"), model},
                                  {QStringLiteral("provider"), provider}}}});
-    status_bar_->ShowTransient(QStringLiteral("Profile default set to %1 · %2")
-                                   .arg(provider, model));
+    status_bar_->ShowTransient(
+        QStringLiteral("Profile default set to %1 · %2").arg(provider, model));
   };
   composer_->on_refresh_models = [this]() {
     supervisor_.RefreshModelOptions(supervisor_.active_index());
@@ -3061,8 +3060,8 @@ void MainWindow::ShowDetachedChat() {
         QJsonObject{{QStringLiteral("model"),
                      QJsonObject{{QStringLiteral("default"), model},
                                  {QStringLiteral("provider"), provider}}}});
-    status_bar_->ShowTransient(QStringLiteral("Profile default set to %1 · %2")
-                                   .arg(provider, model));
+    status_bar_->ShowTransient(
+        QStringLiteral("Profile default set to %1 · %2").arg(provider, model));
   };
   composer->on_refresh_models = [this]() {
     supervisor_.RefreshModelOptions(supervisor_.active_index());
@@ -5461,8 +5460,8 @@ void MainWindow::MoveSessionToProject(const QString& session_id,
   }
   supervisor_.RequestRpc(
       index, QStringLiteral("session.workspace.move"), params,
-      [this, index, profile, session_id, project_id, cwd, is_explicit,
-       label](const QJsonObject& result, const QString& error) {
+      [this, index, profile, session_id, project_id, cwd, is_explicit, label](
+          const QJsonObject& result, const QString& error) {
         if (supervisor_.active_index() != index ||
             supervisor_.ProfileName(index) != profile) {
           return;
@@ -5479,8 +5478,8 @@ void MainWindow::MoveSessionToProject(const QString& session_id,
                 QStringLiteral("Stop the running turn, then move the chat");
           } else if (error.contains(
                          QStringLiteral("working directory does not exist"))) {
-            message = QStringLiteral("Working directory does not exist: %1")
-                          .arg(cwd);
+            message =
+                QStringLiteral("Working directory does not exist: %1").arg(cwd);
           } else {
             message = QStringLiteral("Could not move chat: %1").arg(error);
           }
@@ -5500,8 +5499,7 @@ void MainWindow::MoveSessionToProject(const QString& session_id,
         }
         supervisor_.PatchSession(
             index, session_id,
-            QJsonObject{
-                {QStringLiteral("project_membership"), membership}});
+            QJsonObject{{QStringLiteral("project_membership"), membership}});
         status_bar_->ShowTransient(
             QStringLiteral("Moved chat to %1").arg(label));
         RefreshProjects(true);

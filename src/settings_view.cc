@@ -1259,9 +1259,8 @@ void SettingsView::RebuildForm() {
   for (const QString& key : it->keys) {
     if ((model_main && (key == QStringLiteral("model") ||
                         key == QStringLiteral("agent.reasoning_effort"))) ||
-        (delegation_page &&
-         (key == QStringLiteral("delegation.model") ||
-          key == QStringLiteral("delegation.provider"))) ||
+        (delegation_page && (key == QStringLiteral("delegation.model") ||
+                             key == QStringLiteral("delegation.provider"))) ||
         (fallback_page && key == QStringLiteral("fallback_providers"))) {
       continue;
     }
@@ -2004,8 +2003,7 @@ void SettingsView::AppendModelMainRows() {
 }
 
 void SettingsView::AppendDelegationModelRows() {
-  const QString model =
-      ValueAt(QStringLiteral("delegation.model")).toString();
+  const QString model = ValueAt(QStringLiteral("delegation.model")).toString();
   const QString provider_slug =
       ValueAt(QStringLiteral("delegation.provider")).toString();
   auto* provider_row = new QWidget(form_);
@@ -2076,10 +2074,9 @@ void SettingsView::AppendDelegationModelRows() {
                      }
                    });
 
-  ModelSettingRow(provider_row, form_layout_,
-                  QStringLiteral("Delegation provider"),
-                  QStringLiteral("Provider used for delegated sub-agents."),
-                  provider);
+  ModelSettingRow(
+      provider_row, form_layout_, QStringLiteral("Delegation provider"),
+      QStringLiteral("Provider used for delegated sub-agents."), provider);
   ModelSettingRow(model_row, form_layout_, QStringLiteral("Delegation model"),
                   QStringLiteral("Model used for delegated sub-agents."),
                   model_combo);

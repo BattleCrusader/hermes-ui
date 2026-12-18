@@ -1479,8 +1479,7 @@ void Sidebar::mouseReleaseEvent(QMouseEvent* event) {
     return;
   }
   const QString session_id = drag_session_id_;
-  const bool commit =
-      drag_session_active_ && !drag_project_target_.isEmpty();
+  const bool commit = drag_session_active_ && !drag_project_target_.isEmpty();
   const QString project_id = drag_project_target_;
   drag_session_id_.clear();
   drag_session_active_ = false;
@@ -1517,16 +1516,14 @@ void Sidebar::ShowSessionMenu(const QPoint& global_position,
       continue;
     }
     ++move_targets;
-    QAction* item = move_menu->addAction(
-        node.label.isEmpty() ? node.id : node.label);
+    QAction* item =
+        move_menu->addAction(node.label.isEmpty() ? node.id : node.label);
     const QString target_id = node.id;
-    connect(item, &QAction::triggered, this,
-            [this, session_id, target_id]() {
-              if (on_session_action) {
-                on_session_action(session_id,
-                                  QStringLiteral("move:") + target_id);
-              }
-            });
+    connect(item, &QAction::triggered, this, [this, session_id, target_id]() {
+      if (on_session_action) {
+        on_session_action(session_id, QStringLiteral("move:") + target_id);
+      }
+    });
   }
   if (move_targets == 0) {
     QAction* none = move_menu->addAction(QStringLiteral("No other projects"));

@@ -367,8 +367,8 @@ void PreferencesTest::composerControlsExposeTheSameRoute() {
   // can exist under several providers.
   QCOMPARE(composer.ModelSwitcherHeaderText(),
            QStringLiteral("Using Provider One \u00b7 m1"));
-  QVERIFY(model->toolTip().startsWith(
-      QStringLiteral("Provider One \u00b7 m1")));
+  QVERIFY(
+      model->toolTip().startsWith(QStringLiteral("Provider One \u00b7 m1")));
 
   // The model menu can write the current pick as the profile default.
   QString default_provider;
