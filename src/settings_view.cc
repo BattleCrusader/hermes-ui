@@ -1242,12 +1242,16 @@ void SettingsView::RebuildForm() {
                         selected_subpage == QStringLiteral("moa");
   const bool fallback_page = active_id_ == QStringLiteral("model") &&
                              selected_subpage == QStringLiteral("fallbacks");
+  const bool delegation_page = active_id_ == QStringLiteral("model") &&
+                               selected_subpage == QStringLiteral("delegation");
   if (model_main) {
     AppendModelMainRows();
   } else if (auxiliary_page) {
     AppendAuxiliaryRows();
   } else if (moa_page) {
     AppendMoaRows();
+  } else if (delegation_page) {
+    AppendDelegationModelRows();
   } else if (fallback_page) {
     AppendFallbackRows(ValueAt(QStringLiteral("fallback_providers")));
   }
@@ -1255,6 +1259,9 @@ void SettingsView::RebuildForm() {
   for (const QString& key : it->keys) {
     if ((model_main && (key == QStringLiteral("model") ||
                         key == QStringLiteral("agent.reasoning_effort"))) ||
+        (delegation_page &&
+         (key == QStringLiteral("delegation.model") ||
+          key == QStringLiteral("delegation.provider"))) ||
         (fallback_page && key == QStringLiteral("fallback_providers"))) {
       continue;
     }
@@ -1994,6 +2001,88 @@ void SettingsView::AppendModelMainRows() {
                   QStringLiteral("How much internal reasoning the agent does "
                                  "before answering."),
                   effort);
+}
+
+void SettingsView::AppendDelegationModelRows() {
+  const QString model =
+      ValueAt(QStringLiteral("delegation.model")).toString();
+  const QString provider_slug =
+      ValueAt(QStringLiteral("delegation.provider")).toString();
+  auto* provider_row = new QWidget(form_);
+  provider_row->setObjectName(
+      QStringLiteral("setting_delegation_provider_row"));
+  auto* provider = new QComboBox(provider_row);
+  provider->setObjectName(QStringLiteral("setting_delegation_provider"));
+  provider->setEditable(true);
+  provider->setInsertPolicy(QComboBox::NoInsert);
+  for (const ModelProvider& entry : snapshot_.model_providers) {
+    provider->addItem(entry.slug, entry.slug);
+  }
+  if (!provider_slug.isEmpty() && provider->findData(provider_slug) < 0) {
+    provider->addItem(provider_slug, provider_slug);
+  }
+  provider->setCurrentText(provider_slug);
+
+  auto* model_row = new QWidget(form_);
+  model_row->setObjectName(QStringLiteral("setting_delegation_model_row"));
+  auto* model_combo = new QComboBox(model_row);
+  model_combo->setObjectName(QStringLiteral("setting_delegation_model"));
+  model_combo->setEditable(true);
+  model_combo->setInsertPolicy(QComboBox::NoInsert);
+  const auto fill_models = [this, model_combo](const QString& slug,
+                                               const QString& selected) {
+    model_combo->blockSignals(true);
+    model_combo->clear();
+    for (const ModelProvider& entry : snapshot_.model_providers) {
+      if (entry.slug != slug) {
+        continue;
+      }
+      for (const QString& item : entry.models) {
+        model_combo->addItem(item, item);
+      }
+      break;
+    }
+    if (!selected.isEmpty() && model_combo->findData(selected) < 0) {
+      model_combo->addItem(selected, selected);
+    }
+    const int index = model_combo->findData(selected);
+    if (index >= 0) {
+      model_combo->setCurrentIndex(index);
+    } else if (model_combo->count() > 0) {
+      model_combo->setCurrentIndex(0);
+    } else {
+      model_combo->setCurrentText(selected);
+    }
+    model_combo->blockSignals(false);
+  };
+  fill_models(provider_slug, model);
+
+  QObject::connect(provider, &QComboBox::currentTextChanged, this,
+                   [this, model_combo, fill_models](const QString& text) {
+                     if (building_) {
+                       return;
+                     }
+                     QueueSave(QStringLiteral("delegation.provider"), text);
+                     fill_models(text, QString());
+                     if (!model_combo->currentText().isEmpty()) {
+                       QueueSave(QStringLiteral("delegation.model"),
+                                 model_combo->currentText());
+                     }
+                   });
+  QObject::connect(model_combo, &QComboBox::currentTextChanged, this,
+                   [this](const QString& text) {
+                     if (!building_) {
+                       QueueSave(QStringLiteral("delegation.model"), text);
+                     }
+                   });
+
+  ModelSettingRow(provider_row, form_layout_,
+                  QStringLiteral("Delegation provider"),
+                  QStringLiteral("Provider used for delegated sub-agents."),
+                  provider);
+  ModelSettingRow(model_row, form_layout_, QStringLiteral("Delegation model"),
+                  QStringLiteral("Model used for delegated sub-agents."),
+                  model_combo);
 }
 
 void SettingsView::AppendAuxiliaryRows() {

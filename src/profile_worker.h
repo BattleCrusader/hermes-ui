@@ -26,6 +26,7 @@ class QTimer;
 
 namespace hermes::ui {
 
+struct CachedModelCatalogState;
 struct CachedSessionState;
 
 class GatewayHttp;
@@ -257,6 +258,7 @@ class ProfileWorker : public QObject {
   void FetchSessions(bool full = false);
   void LoadCachedState();
   void ApplyCachedState(CachedSessionState& cache);
+  void LoadCachedModelCatalog();
   struct SessionFetch;
   void FetchSessionPage(const std::shared_ptr<SessionFetch>& fetch, int offset);
   void ApplySessionFetch(const std::shared_ptr<SessionFetch>& fetch);

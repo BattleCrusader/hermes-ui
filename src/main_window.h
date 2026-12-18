@@ -181,6 +181,9 @@ class MainWindow : public QWidget {
   void OnPaneSplitterMoved();
   void SetProjectScope(const QString& project_id, bool ensure_session = true);
   void EnsureSessionForProjectScope();
+  void MoveSessionToProject(const QString& session_id,
+                            const QString& project_id);
+  void SetProjectOrderIds(const QStringList& order_ids);
   void HandleProjectAction(const QString& project_id, const QString& action);
   void ShowProjectAppearance(const QString& project_id);
   void DismissAutoProject(const QString& project_id);
@@ -322,6 +325,9 @@ class MainWindow : public QWidget {
   QString pending_auto_project_session_;
   qint64 pending_auto_project_session_ms_ = 0;
   QStringList dismissed_auto_project_ids_;
+  // Manual sidebar order (persisted native.project_order). Applied by the
+  // sidebar on top of the backend tree order, with Home pinned first.
+  QStringList project_order_ids_;
   bool project_list_pending_ = false;
   bool project_tree_pending_ = false;
   bool project_cache_dirty_ = false;

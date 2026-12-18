@@ -343,6 +343,7 @@ void ProfileWorker::Start() {
   // explicitly not `history_loaded_`, so the canonical REST page replaces
   // them as soon as it arrives instead of pinning stale content forever.
   LoadCachedState();
+  LoadCachedModelCatalog();
 
   // Fetch history before opening the socket: a resume replays events, and the
   // REST page is the canonical base for those deltas.
@@ -586,6 +587,14 @@ void ProfileWorker::SelectSession(const QString& session_id) {
         }
         break;
       }
+    }
+    // A placeholder/new chat has no row yet; keep showing the profile default
+    // restored from the catalog cache instead of blanking both chips.
+    if (state_.model.isEmpty()) {
+      state_.model = profile_model_;
+    }
+    if (state_.provider.isEmpty()) {
+      state_.provider = profile_provider_;
     }
     state_.messages.clear();
     state_.composer_history.clear();
@@ -1533,6 +1542,46 @@ void ProfileWorker::LoadCachedState() {
       });
 }
 
+void ProfileWorker::LoadCachedModelCatalog() {
+  auto cache = std::make_shared<CachedModelCatalogState>();
+  const QString profile = name_;
+  RunBackgroundTask<bool>(
+      this,
+      [cache, profile]() {
+        return LoadModelCatalogCache(profile, cache.get());
+      },
+      [this, cache](bool loaded) {
+        if (!loaded || shutting_down_) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        // A live /api/model/options answer is newer than the disk cache.
+        if (models_loaded_ || !state_.model_providers.empty()) {
+          return;
+        }
+        state_.model_providers = cache->providers;
+        if (cache->model_catalog_serial > 0) {
+          state_.model_catalog_serial = cache->model_catalog_serial;
+        }
+        if (cache->models_loaded) {
+          models_loaded_ = true;
+        }
+        if (profile_provider_.isEmpty()) {
+          profile_provider_ = cache->profile_provider;
+        }
+        if (profile_model_.isEmpty()) {
+          profile_model_ = cache->profile_model;
+        }
+        if (state_.model.isEmpty()) {
+          state_.model = profile_model_;
+        }
+        if (state_.provider.isEmpty()) {
+          state_.provider = profile_provider_;
+        }
+        PublishLocked();
+      });
+}
+
 void ProfileWorker::ApplyCachedState(CachedSessionState& cache) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1961,31 +2010,50 @@ void ProfileWorker::ApplyModelOptions(const QJsonDocument& document) {
   const QString root_provider =
       root.value(QStringLiteral("provider")).toString();
   const QString root_model = root.value(QStringLiteral("model")).toString();
-  std::lock_guard<std::mutex> lock(mutex_);
-  state_.model_providers = std::move(providers);
-  if (!root_provider.isEmpty()) {
-    profile_provider_ = root_provider;
-  }
-  if (!root_model.isEmpty()) {
-    profile_model_ = root_model;
-  }
-  // Root defaults describe the profile's configured model, not necessarily
-  // the model the user picked in this composer. Keep an explicit pick until
-  // the session row or the backend confirms it.
-  if (pinned_model_.isEmpty()) {
+  auto cache = std::make_shared<CachedModelCatalogState>();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_.model_providers = std::move(providers);
     if (!root_provider.isEmpty()) {
-      state_.provider = root_provider;
+      profile_provider_ = root_provider;
     }
     if (!root_model.isEmpty()) {
-      state_.model = root_model;
+      profile_model_ = root_model;
     }
+    // Root defaults describe the profile's configured model, not necessarily
+    // the model the user picked in this composer. Keep an explicit pick until
+    // the session row or the backend confirms it.
+    if (pinned_model_.isEmpty()) {
+      if (!root_provider.isEmpty()) {
+        state_.provider = root_provider;
+      }
+      if (!root_model.isEmpty()) {
+        state_.model = root_model;
+      }
+    }
+    models_loaded_ = true;
+    ++state_.model_catalog_serial;
+    state_.model_catalog_error.clear();
+    cache->profile = name_;
+    cache->providers = state_.model_providers;
+    cache->models_loaded = models_loaded_;
+    cache->model_catalog_serial = state_.model_catalog_serial;
+    cache->profile_provider = profile_provider_;
+    cache->profile_model = profile_model_;
+    PublishLocked();
   }
-  models_loaded_ = true;
-  ++state_.model_catalog_serial;
-  state_.model_catalog_error.clear();
-  PublishLocked();
+  // Persist the refreshed catalog off this thread so a slow disk cannot stall
+  // the provider probe, and a rebuilt worker paints it before re-fetching.
+  RunBackgroundTask<QString>(
+      this,
+      [cache]() {
+        QString error;
+        SaveModelCatalogCache(*cache, &error);
+        return error;
+      },
+      [](QString) {});
   qInfo("model options profile=%s providers=%lld", qUtf8Printable(name_),
-        static_cast<qint64>(state_.model_providers.size()));
+        static_cast<qint64>(cache->providers.size()));
 }
 
 void ProfileWorker::SetModel(const QString& provider, const QString& model) {
@@ -2720,6 +2788,11 @@ void ProfileWorker::PatchSession(const QString& session_id,
   }
   // Reflect the flag locally first so the row reorders without waiting for the
   // round-trip, then re-read the list from the gateway (canonical order).
+  // A project-membership PATCH answers with `project_id` and/or
+  // `project_membership`; prefer that authoritative answer over the request
+  // when reflecting the new owner, and fall back to the requested membership
+  // for older gateways that omit the projection.
+  const QJsonObject response = document.object();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (SessionSummary& session : state_.sessions) {
@@ -2734,6 +2807,40 @@ void ProfileWorker::PatchSession(const QString& session_id,
       }
       if (patch.contains(QStringLiteral("title"))) {
         session.title = patch.value(QStringLiteral("title")).toString();
+      }
+      if (patch.contains(QStringLiteral("project_membership"))) {
+        const QJsonObject requested =
+            patch.value(QStringLiteral("project_membership")).toObject();
+        QString project_id;
+        bool resolved = false;
+        if (response.contains(QStringLiteral("project_id"))) {
+          const QJsonValue value = response.value(QStringLiteral("project_id"));
+          project_id = value.isNull() ? QString() : value.toString();
+          resolved = true;
+        } else if (response.contains(QStringLiteral("project_membership"))) {
+          const QJsonObject membership =
+              response.value(QStringLiteral("project_membership")).toObject();
+          if (membership.contains(QStringLiteral("project_id"))) {
+            project_id =
+                membership.value(QStringLiteral("project_id")).toString();
+            resolved = true;
+          } else if (membership.value(QStringLiteral("state")).toString() ==
+                     QStringLiteral("auto")) {
+            project_id.clear();
+            resolved = true;
+          }
+        }
+        if (!resolved) {
+          project_id =
+              requested.value(QStringLiteral("state")).toString() ==
+                      QStringLiteral("auto")
+                  ? QString()
+                  : requested.value(QStringLiteral("project_id")).toString();
+        }
+        session.project_id = project_id;
+      }
+      if (response.contains(QStringLiteral("cwd"))) {
+        session.cwd = response.value(QStringLiteral("cwd")).toString();
       }
       break;
     }

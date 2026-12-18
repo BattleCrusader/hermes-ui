@@ -59,6 +59,7 @@ class SidebarTest : public QObject {
   void projectScrollSurvivesSnapshotsAndHomeLeads();
   void sessionDensityChangesRowHeightAndContext();
   void collapsedSidebarKeepsNewChatAndNavigation();
+  void projectOrderComposesWithHomeAndSessionDragMoves();
 };
 
 void SidebarTest::projectScrollSurvivesSnapshotsAndHomeLeads() {
@@ -770,6 +771,135 @@ void SidebarTest::emptyProjectStateStillOffersCreate() {
                     add_row.center().toPoint());
   QCOMPARE(adds, 1);
   QVERIFY(sidebar.ClickTargets().size() > 0);
+}
+
+void SidebarTest::projectOrderComposesWithHomeAndSessionDragMoves() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::Sidebar sidebar(theme);
+  sidebar.resize(theme.sidebar_width, 720);
+  sidebar.show();
+
+  hermes::ui::ProfileSnapshot snapshot = SnapshotWithSessions();
+  snapshot.sessions[0].cwd = QStringLiteral("/work/one");
+  sidebar.SetSnapshot(snapshot);
+
+  hermes::ui::ProjectNode home;
+  home.id = QStringLiteral("__no_project__");
+  home.label = QStringLiteral("Home");
+  home.is_no_project = true;
+  home.path = QStringLiteral("/home/user");
+  hermes::ui::ProjectNode one;
+  one.id = QStringLiteral("p1");
+  one.label = QStringLiteral("One");
+  one.path = QStringLiteral("/work/one");
+  hermes::ui::ProjectNode two;
+  two.id = QStringLiteral("p2");
+  two.label = QStringLiteral("Two");
+  two.path = QStringLiteral("/work/two");
+  hermes::ui::ProjectNode three;
+  three.id = QStringLiteral("p3");
+  three.label = QStringLiteral("Three");
+  three.path = QStringLiteral("/work/three");
+
+  // A saved order layers over the backend tree order while Home stays pinned
+  // first, and unknown projects keep their original order after the saved ids.
+  sidebar.SetProjectOrder({QStringLiteral("p2"), QStringLiteral("p1")});
+  sidebar.SetProjects({one, two, three, home}, hermes::ui::AllProjectsId(),
+                      QString(), true);
+  QStringList project_order;
+  for (const hermes::ui::ClickTarget& target : sidebar.ClickTargets()) {
+    if (target.name.startsWith(QStringLiteral("sidebar:project:"))) {
+      project_order.append(
+          target.name.mid(QString::fromLatin1("sidebar:project:").size()));
+    }
+  }
+  QCOMPARE(project_order,
+           (QStringList{QStringLiteral("all"), QStringLiteral("__no_project__"),
+                        QStringLiteral("p2"), QStringLiteral("p1"),
+                        QStringLiteral("p3")}));
+
+  QString moved_session;
+  QString moved_action;
+  sidebar.on_session_action = [&](const QString& session_id,
+                                  const QString& action) {
+    moved_session = session_id;
+    moved_action = action;
+  };
+  auto rect_for = [&sidebar](const QString& name) {
+    for (const hermes::ui::ClickTarget& target : sidebar.ClickTargets()) {
+      if (target.name == name) {
+        return target.rect;
+      }
+    }
+    return QRectF();
+  };
+  const QRectF session_row = rect_for(QStringLiteral("sidebar:session:s0"));
+  const QRectF p2_row = rect_for(QStringLiteral("sidebar:project:p2"));
+  const QRectF home_row =
+      rect_for(QStringLiteral("sidebar:project:__no_project__"));
+  const QRectF p1_row = rect_for(QStringLiteral("sidebar:project:p1"));
+  QVERIFY(!session_row.isNull());
+  QVERIFY(!p2_row.isNull());
+  QVERIFY(!home_row.isNull());
+  QVERIFY(!p1_row.isNull());
+
+  // Dragging the session row onto another project resolves the move target.
+  QTest::mousePress(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                    session_row.center().toPoint());
+  QTest::mouseMove(&sidebar, p2_row.center().toPoint());
+  QTest::mouseRelease(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                      p2_row.center().toPoint());
+  QCOMPARE(moved_session, QStringLiteral("s0"));
+  QCOMPARE(moved_action, QStringLiteral("move:p2"));
+
+  // Home (no folder) and the session's own project are not drop targets.
+  moved_session.clear();
+  moved_action.clear();
+  QTest::mousePress(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                    session_row.center().toPoint());
+  QTest::mouseMove(&sidebar, home_row.center().toPoint());
+  QTest::mouseRelease(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                      home_row.center().toPoint());
+  QVERIFY(moved_action.isEmpty());
+  QTest::mousePress(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                    session_row.center().toPoint());
+  QTest::mouseMove(&sidebar, p1_row.center().toPoint());
+  QTest::mouseRelease(&sidebar, Qt::LeftButton, Qt::NoModifier,
+                      p1_row.center().toPoint());
+  QVERIFY(moved_action.isEmpty());
+
+  // The session context menu exposes the same move targets as a submenu.
+  bool saw_move_menu = false;
+  bool saw_target = false;
+  QTimer::singleShot(20, [&]() {
+    auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    if (popup == nullptr) {
+      return;
+    }
+    for (QAction* action : popup->actions()) {
+      if (!action->text().startsWith(QStringLiteral("Move to project"))) {
+        continue;
+      }
+      saw_move_menu = true;
+      QMenu* submenu = action->menu();
+      if (submenu == nullptr) {
+        break;
+      }
+      for (QAction* target : submenu->actions()) {
+        if (target->text() == QStringLiteral("Two")) {
+          saw_target = true;
+          target->trigger();
+        }
+      }
+    }
+    popup->close();
+  });
+  QTest::mouseClick(&sidebar, Qt::RightButton, Qt::NoModifier,
+                    session_row.center().toPoint());
+  QVERIFY(saw_move_menu);
+  QVERIFY(saw_target);
+  QCOMPARE(moved_session, QStringLiteral("s0"));
+  QCOMPARE(moved_action, QStringLiteral("move:p2"));
 }
 
 QTEST_MAIN(SidebarTest)

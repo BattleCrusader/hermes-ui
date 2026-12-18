@@ -16,6 +16,7 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "src/paint_utils.h"
@@ -543,6 +544,7 @@ void Sidebar::SetProjects(const std::vector<ProjectNode>& projects,
   std::stable_partition(
       projects_.begin(), projects_.end(),
       [](const ProjectNode& node) { return node.is_no_project; });
+  ApplyProjectOrder();
   projects_available_ = available;
   active_project_id_ = active_id;
   const QString previous_scope = project_scope_;
@@ -572,6 +574,95 @@ void Sidebar::SetProjects(const std::vector<ProjectNode>& projects,
     session_scroll_ = 0;
   }
   update();
+}
+
+void Sidebar::SetProjectOrder(const QStringList& order_ids) {
+  if (project_order_ids_ == order_ids) {
+    return;
+  }
+  project_order_ids_ = order_ids;
+  ApplyProjectOrder();
+  update();
+}
+
+void Sidebar::ApplyProjectOrder() {
+  if (project_order_ids_.isEmpty() || projects_.size() < 2) {
+    return;
+  }
+  std::vector<ProjectNode> ordered;
+  ordered.reserve(projects_.size());
+  std::vector<bool> used(projects_.size(), false);
+  // Home stays pinned above every user-ordered project.
+  for (std::size_t i = 0; i < projects_.size(); ++i) {
+    if (projects_[i].is_no_project) {
+      ordered.push_back(projects_[i]);
+      used[i] = true;
+    }
+  }
+  for (const QString& id : project_order_ids_) {
+    for (std::size_t i = 0; i < projects_.size(); ++i) {
+      if (!used[i] && !projects_[i].is_no_project && projects_[i].id == id) {
+        ordered.push_back(projects_[i]);
+        used[i] = true;
+        break;
+      }
+    }
+  }
+  // Projects the user has not ordered yet keep their backend tree order and
+  // stay below the saved order instead of jumping to the top.
+  for (std::size_t i = 0; i < projects_.size(); ++i) {
+    if (!used[i]) {
+      ordered.push_back(projects_[i]);
+    }
+  }
+  projects_ = std::move(ordered);
+}
+
+QString Sidebar::CurrentProjectForSession(const QString& session_id) const {
+  QString cwd;
+  for (const SessionSummary& session : snapshot_.sessions) {
+    if (session.id == session_id) {
+      cwd = session.cwd.trimmed();
+      break;
+    }
+  }
+  if (!cwd.isEmpty()) {
+    QString best;
+    int best_length = -1;
+    for (const ProjectNode& node : projects_) {
+      if (node.is_no_project || node.path.isEmpty()) {
+        continue;
+      }
+      const bool inside =
+          cwd == node.path || cwd.startsWith(node.path + QLatin1Char('/'));
+      if (inside && node.path.size() > best_length) {
+        best = node.id;
+        best_length = node.path.size();
+      }
+    }
+    if (!best.isEmpty()) {
+      return best;
+    }
+  }
+  for (const ProjectNode& node : projects_) {
+    if (node.session_ids.contains(session_id)) {
+      return node.id;
+    }
+  }
+  return QString();
+}
+
+bool Sidebar::MoveTargetProject(const QString& session_id,
+                                const QString& project_id) const {
+  if (session_id.isEmpty() || project_id.isEmpty() ||
+      project_id == AllProjectsId()) {
+    return false;
+  }
+  const ProjectNode* node = FindProjectNode(project_id);
+  if (node == nullptr || node->is_no_project || node->path.isEmpty()) {
+    return false;
+  }
+  return project_id != CurrentProjectForSession(session_id);
 }
 
 void Sidebar::RebuildHitRects() {
@@ -1213,6 +1304,9 @@ void Sidebar::paintEvent(QPaintEvent* event) {
 void Sidebar::mousePressEvent(QMouseEvent* event) {
   RebuildHitRects();
   const QPointF position = event->position();
+  drag_session_id_.clear();
+  drag_session_active_ = false;
+  drag_project_target_.clear();
 
   if (event->button() == Qt::RightButton) {
     for (const ProjectRect& row : project_rects_) {
@@ -1365,8 +1459,11 @@ void Sidebar::mousePressEvent(QMouseEvent* event) {
   }
   for (const RowRect& row : session_rects_) {
     if (row.rect.contains(position)) {
-      selected_session_id_ =
-          snapshot_.sessions[static_cast<std::size_t>(row.index)].id;
+      const SessionSummary& session =
+          snapshot_.sessions[static_cast<std::size_t>(row.index)];
+      drag_session_id_ = session.id;
+      drag_press_pos_ = position;
+      selected_session_id_ = session.id;
       update();
       if (on_session_selected) {
         on_session_selected(selected_session_id_);
@@ -1374,6 +1471,25 @@ void Sidebar::mousePressEvent(QMouseEvent* event) {
       return;
     }
   }
+}
+
+void Sidebar::mouseReleaseEvent(QMouseEvent* event) {
+  if (drag_session_id_.isEmpty()) {
+    QWidget::mouseReleaseEvent(event);
+    return;
+  }
+  const QString session_id = drag_session_id_;
+  const bool commit =
+      drag_session_active_ && !drag_project_target_.isEmpty();
+  const QString project_id = drag_project_target_;
+  drag_session_id_.clear();
+  drag_session_active_ = false;
+  drag_project_target_.clear();
+  update();
+  if (commit && on_session_action) {
+    on_session_action(session_id, QStringLiteral("move:") + project_id);
+  }
+  QWidget::mouseReleaseEvent(event);
 }
 
 void Sidebar::ShowSessionMenu(const QPoint& global_position,
@@ -1391,6 +1507,31 @@ void Sidebar::ShowSessionMenu(const QPoint& global_position,
   QAction* pin = menu.addAction(pinned ? QStringLiteral("Unpin")
                                        : QStringLiteral("Pin to top"));
   QAction* rename = menu.addAction(QStringLiteral("Rename…"));
+  // Re-home the session at another project's root folder. Folderless projects
+  // (the Home bucket) and the session's current owner are not targets; the
+  // same rule the pointer-drag drop applies.
+  QMenu* move_menu = menu.addMenu(QStringLiteral("Move to project…"));
+  int move_targets = 0;
+  for (const ProjectNode& node : projects_) {
+    if (!MoveTargetProject(session_id, node.id)) {
+      continue;
+    }
+    ++move_targets;
+    QAction* item = move_menu->addAction(
+        node.label.isEmpty() ? node.id : node.label);
+    const QString target_id = node.id;
+    connect(item, &QAction::triggered, this,
+            [this, session_id, target_id]() {
+              if (on_session_action) {
+                on_session_action(session_id,
+                                  QStringLiteral("move:") + target_id);
+              }
+            });
+  }
+  if (move_targets == 0) {
+    QAction* none = move_menu->addAction(QStringLiteral("No other projects"));
+    none->setEnabled(false);
+  }
   menu.addSeparator();
   QAction* archive = menu.addAction(archived ? QStringLiteral("Unarchive")
                                              : QStringLiteral("Archive"));
@@ -1432,6 +1573,12 @@ void Sidebar::ShowProjectMenu(const QPoint& global_position,
   QMenu menu(this);
   QAction* open = menu.addAction(QStringLiteral("Enter project"));
   QAction* create_chat = menu.addAction(QStringLiteral("New chat in project"));
+  QAction* move_up = nullptr;
+  QAction* move_down = nullptr;
+  if (node != nullptr && !node->is_no_project) {
+    move_up = menu.addAction(QStringLiteral("Move up"));
+    move_down = menu.addAction(QStringLiteral("Move down"));
+  }
   QAction* reveal_path = nullptr;
   QAction* copy_path = nullptr;
   if (has_path) {
@@ -1483,6 +1630,10 @@ void Sidebar::ShowProjectMenu(const QPoint& global_position,
     emit_action(QStringLiteral("scope"));
   } else if (chosen == create_chat) {
     emit_action(QStringLiteral("new"));
+  } else if (chosen == move_up) {
+    emit_action(QStringLiteral("move_up"));
+  } else if (chosen == move_down) {
+    emit_action(QStringLiteral("move_down"));
   } else if (chosen == reveal_path) {
     emit_action(QStringLiteral("reveal_path"));
   } else if (chosen == copy_path) {
@@ -1510,6 +1661,27 @@ void Sidebar::ShowProjectMenu(const QPoint& global_position,
 void Sidebar::mouseMoveEvent(QMouseEvent* event) {
   RebuildHitRects();
   const QPointF position = event->position();
+  if (!drag_session_id_.isEmpty()) {
+    const QPointF delta = position - drag_press_pos_;
+    if (!drag_session_active_ &&
+        (std::abs(delta.x()) + std::abs(delta.y())) >= 5.0) {
+      drag_session_active_ = true;
+    }
+    QString target;
+    if (drag_session_active_) {
+      for (const ProjectRect& row : project_rects_) {
+        if (row.rect.contains(position) &&
+            MoveTargetProject(drag_session_id_, row.id)) {
+          target = row.id;
+          break;
+        }
+      }
+    }
+    if (target != drag_project_target_) {
+      drag_project_target_ = target;
+      update();
+    }
+  }
   int next_session = -1;
   for (const RowRect& row : session_rects_) {
     if (row.rect.contains(position)) {

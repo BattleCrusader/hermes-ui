@@ -98,6 +98,30 @@ namespace {
 
 constexpr int kComposerHistoryLimit = 500;
 
+QString EncodeProjectOrderIds(const QStringList& ids) {
+  QJsonArray array;
+  for (const QString& id : ids) {
+    array.push_back(id);
+  }
+  return QString::fromUtf8(
+      QJsonDocument(array).toJson(QJsonDocument::Compact));
+}
+
+QStringList DecodeProjectOrderIds(const QString& encoded) {
+  QStringList ids;
+  if (encoded.trimmed().isEmpty()) {
+    return ids;
+  }
+  const QJsonDocument document = QJsonDocument::fromJson(encoded.toUtf8());
+  for (const QJsonValue& value : document.array()) {
+    const QString id = value.toString().trimmed();
+    if (!id.isEmpty() && !ids.contains(id)) {
+      ids.push_back(id);
+    }
+  }
+  return ids;
+}
+
 QString DeferredCompletionKey(const QString& profile,
                              const QString& session_id) {
   return profile + QLatin1Char('\n') + session_id;
@@ -237,6 +261,9 @@ MainWindow::MainWindow(ThemeMode mode, bool enable_streaming, QWidget* parent)
                  QString());
   dismissed_auto_project_ids_ = DecodeDismissedAutoProjectIds(
       NativePref(QStringLiteral("native.dismissed_auto_projects")));
+  project_order_ids_ =
+      DecodeProjectOrderIds(NativePref(QStringLiteral("native.project_order")));
+  sidebar_->SetProjectOrder(project_order_ids_);
 
   poll_timer_ = new QTimer(this);
   poll_timer_->setInterval(60);
@@ -490,6 +517,19 @@ void MainWindow::BuildUi() {
   };
   composer_->on_use_default_model = [this]() {
     supervisor_.UseDefaultModel(supervisor_.active_index());
+  };
+  composer_->on_set_default_model = [this](const QString& provider,
+                                           const QString& model) {
+    if (provider.isEmpty() || model.isEmpty()) {
+      return;
+    }
+    supervisor_.SaveConfig(
+        supervisor_.active_index(),
+        QJsonObject{{QStringLiteral("model"),
+                     QJsonObject{{QStringLiteral("default"), model},
+                                 {QStringLiteral("provider"), provider}}}});
+    status_bar_->ShowTransient(QStringLiteral("Profile default set to %1 · %2")
+                                   .arg(provider, model));
   };
   composer_->on_refresh_models = [this]() {
     supervisor_.RefreshModelOptions(supervisor_.active_index());
@@ -3011,6 +3051,19 @@ void MainWindow::ShowDetachedChat() {
   composer->on_use_default_model = [this]() {
     supervisor_.UseDefaultModel(supervisor_.active_index());
   };
+  composer->on_set_default_model = [this](const QString& provider,
+                                          const QString& model) {
+    if (provider.isEmpty() || model.isEmpty()) {
+      return;
+    }
+    supervisor_.SaveConfig(
+        supervisor_.active_index(),
+        QJsonObject{{QStringLiteral("model"),
+                     QJsonObject{{QStringLiteral("default"), model},
+                                 {QStringLiteral("provider"), provider}}}});
+    status_bar_->ShowTransient(QStringLiteral("Profile default set to %1 · %2")
+                                   .arg(provider, model));
+  };
   composer->on_refresh_models = [this]() {
     supervisor_.RefreshModelOptions(supervisor_.active_index());
   };
@@ -3713,6 +3766,11 @@ void MainWindow::AttachFileForProbe(const QString& local_path) {
 void MainWindow::HandleSessionAction(const QString& session_id,
                                      const QString& action) {
   const int index = supervisor_.active_index();
+  if (action.startsWith(QStringLiteral("move:"))) {
+    MoveSessionToProject(session_id, action.mid(5));
+    Refresh();
+    return;
+  }
   if (action == QStringLiteral("pin")) {
     supervisor_.PatchSession(index, session_id,
                              QJsonObject{{QStringLiteral("pinned"), true}});
@@ -5357,6 +5415,108 @@ void MainWindow::SetProjectPrimaryFolder(const ProjectInfo& project) {
       });
 }
 
+void MainWindow::MoveSessionToProject(const QString& session_id,
+                                      const QString& project_id) {
+  const int index = supervisor_.active_index();
+  if (index < 0 || index >= supervisor_.profile_count() ||
+      session_id.isEmpty() || project_id.isEmpty()) {
+    return;
+  }
+  const std::vector<ProjectNode> rows = SidebarProjectRows();
+  const auto node_it = std::find_if(
+      rows.begin(), rows.end(),
+      [&project_id](const ProjectNode& node) { return node.id == project_id; });
+  bool is_explicit = true;
+  QString label = project_id;
+  if (node_it != rows.end()) {
+    is_explicit = !node_it->is_auto && !node_it->is_no_project;
+    if (!node_it->label.isEmpty()) {
+      label = node_it->label;
+    }
+  } else {
+    const ProjectInfo* info = FindProject(project_id);
+    if (info == nullptr) {
+      status_bar_->ShowTransient(
+          QStringLiteral("Could not move chat: unknown project"));
+      return;
+    }
+    if (!info->name.isEmpty()) {
+      label = info->name;
+    }
+  }
+  QString cwd = ProjectWorkingDirectory(project_state_, project_id);
+  if (cwd.isEmpty() && node_it != rows.end()) {
+    cwd = node_it->path;
+  }
+  if (cwd.isEmpty()) {
+    status_bar_->ShowTransient(
+        QStringLiteral("That project has no folder to move into"));
+    return;
+  }
+  const QString profile = supervisor_.ProfileName(index);
+  QJsonObject params{{QStringLiteral("session_key"), session_id},
+                     {QStringLiteral("cwd"), cwd}};
+  if (!profile.isEmpty()) {
+    params.insert(QStringLiteral("profile"), profile);
+  }
+  supervisor_.RequestRpc(
+      index, QStringLiteral("session.workspace.move"), params,
+      [this, index, profile, session_id, project_id, cwd, is_explicit,
+       label](const QJsonObject& result, const QString& error) {
+        if (supervisor_.active_index() != index ||
+            supervisor_.ProfileName(index) != profile) {
+          return;
+        }
+        if (!error.isEmpty()) {
+          QString message;
+          const QString reason = result.value(QStringLiteral("data"))
+                                     .toObject()
+                                     .value(QStringLiteral("reason"))
+                                     .toString();
+          if (error.contains(QStringLiteral("session_busy")) ||
+              reason == QStringLiteral("session_busy")) {
+            message =
+                QStringLiteral("Stop the running turn, then move the chat");
+          } else if (error.contains(
+                         QStringLiteral("working directory does not exist"))) {
+            message = QStringLiteral("Working directory does not exist: %1")
+                          .arg(cwd);
+          } else {
+            message = QStringLiteral("Could not move chat: %1").arg(error);
+          }
+          status_bar_->ShowTransient(message);
+          return;
+        }
+        // `session.workspace.move` only re-homes the folder. The backend
+        // project tree is keyed by project membership, so finish with the
+        // fenced PATCH and let PatchSession reflect project_id locally.
+        QJsonObject membership;
+        if (is_explicit) {
+          membership.insert(QStringLiteral("project_id"), project_id);
+          membership.insert(QStringLiteral("state"),
+                            QStringLiteral("assigned"));
+        } else {
+          membership.insert(QStringLiteral("state"), QStringLiteral("auto"));
+        }
+        supervisor_.PatchSession(
+            index, session_id,
+            QJsonObject{
+                {QStringLiteral("project_membership"), membership}});
+        status_bar_->ShowTransient(
+            QStringLiteral("Moved chat to %1").arg(label));
+        RefreshProjects(true);
+      });
+}
+
+void MainWindow::SetProjectOrderIds(const QStringList& order_ids) {
+  project_order_ids_ = order_ids;
+  SetNativePref(QStringLiteral("native.project_order"),
+                EncodeProjectOrderIds(order_ids));
+  if (sidebar_ != nullptr) {
+    sidebar_->SetProjectOrder(order_ids);
+  }
+}
+
 void MainWindow::HandleProjectAction(const QString& project_id,
                                      const QString& action) {
   if (action == QStringLiteral("copy_path") ||
@@ -5388,6 +5548,31 @@ void MainWindow::HandleProjectAction(const QString& project_id,
   }
   if (action == QStringLiteral("scope")) {
     SetProjectScope(project_id);
+    return;
+  }
+  if (action == QStringLiteral("move_up") ||
+      action == QStringLiteral("move_down")) {
+    QStringList ids;
+    for (const ProjectNode& node : FilterVisibleProjects(
+             SidebarProjectRows(), dismissed_auto_project_ids_)) {
+      if (!node.is_no_project) {
+        ids.append(node.id);
+      }
+    }
+    const int index = ids.indexOf(project_id);
+    if (index < 0) {
+      return;
+    }
+    const int delta = action == QStringLiteral("move_up") ? -1 : 1;
+    const int next = std::clamp(index + delta, 0,
+                                static_cast<int>(ids.size()) - 1);
+    if (next == index) {
+      return;
+    }
+    ids.removeAt(index);
+    ids.insert(next, project_id);
+    SetProjectOrderIds(ids);
+    RefreshSidebarProjectRows();
     return;
   }
   if (action == QStringLiteral("new")) {

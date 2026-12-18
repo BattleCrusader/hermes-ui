@@ -4809,6 +4809,86 @@ void SettingsViewTest::delegationEditsModelFallbacksAndProfileRoutes() {
   QCOMPARE(actions, 3);
   QCOMPARE(body.value(QStringLiteral("default")).toString(),
            QStringLiteral("ceo"));
+
+  // The Model section's Delegation subpage renders delegation.provider and
+  // delegation.model as editable catalog pickers (NoInsert), keeping unknown
+  // current values selectable.
+  hermes::ui::SettingsView model_view(theme);
+  QJsonObject model_saved;
+  model_view.on_save = [&](const QJsonObject& patch) {
+    model_saved = patch;
+  };
+  model_view.show();
+  hermes::ui::ProfileSnapshot model_snapshot = Snapshot();
+  model_snapshot.name = QStringLiteral("default");
+  model_snapshot.config.insert(
+      QStringLiteral("delegation"),
+      QJsonObject{
+          {QStringLiteral("provider"), QStringLiteral("custom-provider")},
+          {QStringLiteral("model"), QStringLiteral("custom-model")},
+          {QStringLiteral("max_iterations"), 7}});
+  hermes::ui::ModelProvider first;
+  first.name = QStringLiteral("Provider One");
+  first.slug = QStringLiteral("p1");
+  first.models = {QStringLiteral("m1"), QStringLiteral("m2")};
+  hermes::ui::ModelProvider second;
+  second.name = QStringLiteral("Provider Two");
+  second.slug = QStringLiteral("p2");
+  second.models = {QStringLiteral("m3"), QStringLiteral("m4")};
+  model_snapshot.model_providers = {first, second};
+  model_view.SetSnapshot(model_snapshot);
+  auto* model_nav =
+      model_view.findChild<QListWidget*>(QStringLiteral("settingsNav"));
+  QVERIFY(model_nav != nullptr);
+  for (int i = 0; i < model_nav->count(); ++i) {
+    if (model_nav->item(i)->data(Qt::UserRole).toString() ==
+        QStringLiteral("model")) {
+      model_nav->setCurrentRow(i);
+      break;
+    }
+  }
+  auto* delegation_chip = model_view.findChild<QPushButton*>(
+      QStringLiteral("settingsSubpage_model_delegation"));
+  QVERIFY(delegation_chip != nullptr);
+  delegation_chip->click();
+  auto* delegation_provider = model_view.findChild<QComboBox*>(
+      QStringLiteral("setting_delegation_provider"));
+  auto* delegation_model = model_view.findChild<QComboBox*>(
+      QStringLiteral("setting_delegation_model"));
+  QVERIFY(delegation_provider != nullptr);
+  QVERIFY(delegation_model != nullptr);
+  QVERIFY(delegation_provider->isEditable());
+  QVERIFY(delegation_model->isEditable());
+  QCOMPARE(delegation_provider->insertPolicy(), QComboBox::NoInsert);
+  QCOMPARE(delegation_model->insertPolicy(), QComboBox::NoInsert);
+  QCOMPARE(delegation_provider->currentText(),
+           QStringLiteral("custom-provider"));
+  QCOMPARE(delegation_model->currentText(), QStringLiteral("custom-model"));
+  QVERIFY(delegation_provider->findText(QStringLiteral("p1")) >= 0);
+  QVERIFY(delegation_provider->findText(QStringLiteral("p2")) >= 0);
+  QVERIFY(delegation_model->findText(QStringLiteral("custom-model")) >= 0);
+
+  delegation_provider->setCurrentIndex(
+      delegation_provider->findData(QStringLiteral("p2")));
+  QTest::qWait(800);
+  QCOMPARE(model_saved.value(QStringLiteral("delegation"))
+               .toObject()
+               .value(QStringLiteral("provider"))
+               .toString(),
+           QStringLiteral("p2"));
+  QCOMPARE(delegation_model->currentText(), QStringLiteral("m3"));
+  QCOMPARE(model_saved.value(QStringLiteral("delegation"))
+               .toObject()
+               .value(QStringLiteral("model"))
+               .toString(),
+           QStringLiteral("m3"));
+  delegation_model->setCurrentText(QStringLiteral("custom-model-2"));
+  QTest::qWait(800);
+  QCOMPARE(model_saved.value(QStringLiteral("delegation"))
+               .toObject()
+               .value(QStringLiteral("model"))
+               .toString(),
+           QStringLiteral("custom-model-2"));
 }
 
 void SettingsViewTest::modelSectionEditsProviderModelAndReasoning() {

@@ -369,6 +369,35 @@ void PreferencesTest::composerControlsExposeTheSameRoute() {
            QStringLiteral("Using Provider One \u00b7 m1"));
   QVERIFY(model->toolTip().startsWith(
       QStringLiteral("Provider One \u00b7 m1")));
+
+  // The model menu can write the current pick as the profile default.
+  QString default_provider;
+  QString default_model;
+  composer.on_set_default_model = [&](const QString& provider,
+                                      const QString& model_id) {
+    default_provider = provider;
+    default_model = model_id;
+  };
+  composer.show();
+  bool saw_set_default = false;
+  QTimer::singleShot(20, [&]() {
+    auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    if (popup == nullptr) {
+      return;
+    }
+    for (QAction* action : popup->actions()) {
+      if (action->text() == QStringLiteral("Set as profile default")) {
+        saw_set_default = action->isEnabled();
+        action->trigger();
+      }
+    }
+    popup->close();
+  });
+  QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier,
+                    model->rect().center());
+  QVERIFY(saw_set_default);
+  QCOMPARE(default_provider, QStringLiteral("p1"));
+  QCOMPARE(default_model, QStringLiteral("m1"));
 }
 
 void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {
@@ -3796,6 +3825,42 @@ void PreferencesTest::uiCacheRoundTripsSessionsAndProjects() {
   QVERIFY(loaded_project.projects.projects[0].folders[0].is_primary);
   QCOMPARE(loaded_project.projects.tree[0].session_ids,
            QStringList{QStringLiteral("s1")});
+
+  hermes::ui::CachedModelCatalogState catalog_cache;
+  catalog_cache.profile = QStringLiteral("default");
+  catalog_cache.models_loaded = true;
+  catalog_cache.model_catalog_serial = 7;
+  catalog_cache.profile_provider = QStringLiteral("p1");
+  catalog_cache.profile_model = QStringLiteral("m1");
+  hermes::ui::ModelProvider provider;
+  provider.name = QStringLiteral("Provider One");
+  provider.slug = QStringLiteral("p1");
+  provider.models = {QStringLiteral("m1"), QStringLiteral("m2")};
+  catalog_cache.providers.push_back(provider);
+  QVERIFY(hermes::ui::SaveModelCatalogCache(catalog_cache, &error));
+  hermes::ui::CachedModelCatalogState loaded_catalog;
+  QVERIFY(hermes::ui::LoadModelCatalogCache(QStringLiteral("default"),
+                                            &loaded_catalog));
+  QVERIFY(loaded_catalog.models_loaded);
+  QCOMPARE(loaded_catalog.model_catalog_serial, 7);
+  QCOMPARE(loaded_catalog.profile_provider, QStringLiteral("p1"));
+  QCOMPARE(loaded_catalog.profile_model, QStringLiteral("m1"));
+  QCOMPARE(static_cast<int>(loaded_catalog.providers.size()), 1);
+  QCOMPARE(loaded_catalog.providers[0].slug, QStringLiteral("p1"));
+  QCOMPARE(loaded_catalog.providers[0].models,
+           (QStringList{QStringLiteral("m1"), QStringLiteral("m2")}));
+  {
+    QFile file(hermes::ui::ModelCatalogCachePath(QStringLiteral("default")));
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(
+        QJsonDocument(
+            QJsonObject{{QStringLiteral("version"), 999},
+                        {QStringLiteral("profile"), QStringLiteral("default")},
+                        {QStringLiteral("model_providers"), QJsonArray{}}})
+            .toJson(QJsonDocument::Compact));
+  }
+  QVERIFY(!hermes::ui::LoadModelCatalogCache(QStringLiteral("default"),
+                                             &loaded_catalog));
 
   // The cache keeps a useful recent window, never a second full database.
   hermes::ui::CachedSessionState dense;

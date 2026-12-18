@@ -1039,6 +1039,14 @@ void Composer::ShowModelMenu() {
       on_use_default_model();
     }
   });
+  QAction* set_default =
+      menu.addAction(QStringLiteral("Set as profile default"));
+  set_default->setEnabled(!provider_.isEmpty() && !model_label_.isEmpty());
+  connect(set_default, &QAction::triggered, this, [this]() {
+    if (on_set_default_model) {
+      on_set_default_model(provider_, model_label_);
+    }
+  });
   QAction* visibility = menu.addAction(QStringLiteral("Visible models…"));
   connect(visibility, &QAction::triggered, this,
           [this]() { ShowModelVisibilityDialog(); });

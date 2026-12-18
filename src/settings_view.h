@@ -97,6 +97,7 @@ class SettingsView : public QWidget {
   void AppendMemoryRows();
   void AppendAudioDeviceRows();
   void AppendModelMainRows();
+  void AppendDelegationModelRows();
   void AppendAuxiliaryRows();
   void AppendMoaRows();
   void AppendFallbackRows(const QJsonValue& value);

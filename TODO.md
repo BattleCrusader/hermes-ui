@@ -33,14 +33,51 @@ not enough; only then is the row removed.
 | 2 | Providers, keys, vault, gateway | Provider accounts, API keys, custom endpoints, `/api/env`, credential vault, web access | **done** |
 | 3 | Plugins, billing, updates | Plugin inventory, billing/plans, managed updates | **partial** — list + rescan + hub enable/disable/update/remove + lazy catalog install + manifest `settings_schema` forms + separate name/description search and 10/20/30/50/100-row paging for installed and catalog lists; billing/plans and plugin deep-link pages missing |
 | 4 | Cron, artifacts, capabilities | Cron jobs/runs/actions; artifact browser/preview; skills/toolsets/MCP | **partial** — cron jobs + runs + blueprints + delivery targets + create/edit, with wrapped 80%-width cards and an icon action row per task; artifacts browse/edit/save/mkdir/delete/upload/download/image preview, file browser rooted at the scoped project (home when unscoped) with refresh-safe list/preview scroll and docs-style Markdown preview; capability inventory + MCP add/test/toggle/OAuth/catalog/raw edit + skill enable/lock/edit/new + hub sources/search/preview/scan/install/update/uninstall + per-toolset provider/env/model config; connector accounts (rename/remove), tools (cached/refresh), catalog browse, list/connect + operation polling; generated HTML/SVG/code artifact browser with version history, copy/save and source toggle; generated artifacts bind to the selected session’s project (preview project chip opens that project’s Artifacts page, Save defaults to its root) |
-| 5 | Chat parity | Full markdown, attachments/images, inline cards, message actions, session import/export | **partial** — full markdown (headings/lists/tasks/quotes/rules/tables/links/images/diff/math/mermaid/artifacts/footnotes/citations), reasoning blocks, attachment chips/thumbnails/clipboard paste/overflow drawer/removal/drag-drop, prompt history with view/edit/delete for queued and steered entries plus background side tasks (running/completed output, Run again, dismiss) and backend pending-admission edit/replace/cancel/steer plus ACK-gated “Inject now” into the live turn, context meter, `@` path completion, queue/steer, file dictation and gateway live-voice input, session export/import, edit/regenerate, the desktop hover action row on every message item (assistant: duration/branch/copy/copy-full/read-aloud/refresh/react; user: branch/copy/copy-full/read-aloud/edit/react; system/tool-only: copy/copy-full), right-click branch/rewind/react/delete, read-aloud, inline transcript cards, client-side prompt pinning, profile-scoped projects (backend-derived membership, sidebar scope filter, project-entry session selection/blank-chat creation, create/edit/delete, folder mutators, project cwd for new chats), right rail Project/Git/Terminal + Context/Agents/Todo/Timeline/Outputs accordion (collapsible/resizable shell splitter, project file tree with themed Markdown/HTML/image/code preview, one collapsible
+| 5 | Chat parity | Full markdown, attachments/images, inline cards, message actions, session import/export | **partial** — full markdown (headings/lists/tasks/quotes/rules/tables/links/images/diff/math/mermaid/artifacts/footnotes/citations), reasoning blocks, attachment chips/thumbnails/clipboard paste/overflow drawer/removal/drag-drop, prompt history with view/edit/delete for queued and steered entries plus background side tasks (running/completed output, Run again, dismiss) and backend pending-admission edit/replace/cancel/steer plus ACK-gated “Inject now” into the live turn, context meter, `@` path completion, queue/steer, file dictation and gateway live-voice input, session export/import, edit/regenerate, the desktop hover action row on every message item (assistant: duration/branch/copy/copy-full/read-aloud/refresh/react; user: branch/copy/copy-full/read-aloud/edit/react; system/tool-only: copy/copy-full), right-click branch/rewind/react/delete, read-aloud, inline transcript cards, client-side prompt pinning, profile-scoped projects (backend-derived membership, sidebar scope filter, project-entry session selection/blank-chat creation, create/edit/delete, folder mutators, project cwd for new chats, move-to-project menu/pointer drag with workspace.move + fenced membership PATCH, persisted sidebar project order with up/down reorder), right rail Project/Git/Terminal + Context/Agents/Todo/Timeline/Outputs accordion (collapsible/resizable shell splitter, project file tree with themed Markdown/HTML/image/code preview, one collapsible
 Git card per project repository with independent status, per-file
 stage/unstage, a `.gitignore` editor, a staged-only commit path, a textual
 diff preview, push/AI message, PTY-backed embedded shell, prompt filtering, row
 jumps and generated-artifact versions), and a chat-header session search bar with context completion that owns Ctrl+F; project appearance/auto-project hide and model-visibility overlay, plus a transcript-derived generated-artifact browser in the right rail (HTML/SVG/code detection, versions, copy/save/browser/source) |
 | 6 | Platform surfaces | Agents/teams, messaging onboarding, webhooks, voice, browser/computer use, HUD/pets/starmap, multi-window, quick entry | **partial** — messaging inventory/toggles/test + Telegram and WhatsApp QR onboarding, Bots, Webhooks, event-driven agents panel with steer/stop/handoff, read-aloud TTS with output-device selection, gateway live microphone input, starmap, quick entry, computer-use diagnostics/grant, terminal-backend picker, desktop-pet overlay, a detachable chat window, and browser/CDP automation (`browser.manage` discovery plus a native CDP client for screenshots and coordinate input, with real-profile consent); GPT-Live/WebRTC voice sessions, floating HUD/wake indicator and the remaining multi-window panes still missing |
-| 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale); marketplace themes and 68 subpages/pickers missing |
+| 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale), Model delegation provider/model catalog pickers, and the composer’s “Set as profile default” config write; marketplace themes and 68 subpages/pickers missing |
 | 8 | Parity audit | All routes, 307 REST paths, 26 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 146/307 paths seen, 161 gaps, 3 native-only); event and route rows still enforced by hand |
+
+## Status update — 2026-12-19 (movable chats, delegation pickers, default model, catalog cache)
+
+- [x] `Sidebar::ShowSessionMenu` adds a **Move to project…** submenu (current
+      owner, Home and folderless rows excluded) and a pointer drag resolves the
+      same targets from the clipped `project_rects_`/`session_rects_` hit rects
+      (`mousePressEvent`/`mouseMoveEvent`/`mouseReleaseEvent`). Both emit
+      `move:<project_id>` through `MainWindow::HandleSessionAction` →
+      `Supervisor::RequestRpc("session.workspace.move", {session_key, cwd})`;
+      success then sends the `project_membership` PATCH through the existing
+      fenced `ProfileWorker::PatchSession`, which reflects the response’s
+      `project_id`/`project_membership` (or `cwd`) onto the cached session row.
+      `session_busy` and `working directory does not exist` surface as readable
+      status-bar errors instead of silent no-ops.
+- [x] Project rows gain **Move up** / **Move down**; the order persists as
+      `native.project_order`, and `Sidebar::SetProjectOrder` layers it over the
+      backend `projects.tree` order in `Sidebar::SetProjects` while Home stays
+      pinned first and unordered projects keep their tree order.
+- [x] The Model section’s Delegation subpage special-cases
+      `delegation.provider`/`delegation.model` into editable `NoInsert`
+      QComboBoxes built from `snapshot_.model_providers` and the chosen
+      provider’s models, keeping unknown current values selectable; changing
+      the provider refills and saves the model too.
+- [x] The composer model menu gains **Set as profile default** for the current
+      pick, writing `model.default`/`model.provider` through
+      `ProfileWorker::SaveConfig` (the config PUT); the published snapshot
+      repaints the composer and sidebar.
+- [x] `CachedModelCatalogState` caches `model_providers`, `models_loaded`,
+      `model_catalog_serial` and profile defaults (`cache_store.h/.cc`); the
+      worker loads it in `Start()` and consults it in `SelectSession`, so a
+      rebuilt worker keeps the refreshed picker instead of dropping to an empty
+      list before the slow provider probe answers. A live answer still wins.
+- [x] Tests: `SidebarTest::projectOrderComposesWithHomeAndSessionDragMoves`,
+      extended `SettingsViewTest::delegationEditsModelFallbacksAndProfileRoutes`,
+      `PreferencesTest::composerControlsExposeTheSameRoute` and
+      `uiCacheRoundTripsSessionsAndProjects`. Full native suite **10/10 passed**
+      (28.37 s); clang-format and cpplint clean for the touched files.
 
 ## Status update — 2026-12-19 (generated artifacts bind to their session’s project)
 

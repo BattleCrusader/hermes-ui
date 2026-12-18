@@ -56,6 +56,9 @@ class Sidebar : public QWidget {
   void SetProjects(const std::vector<ProjectNode>& projects,
                    const QString& scope_id, const QString& active_id,
                    bool available = false);
+  // Persisted manual project order applied on top of the backend tree order.
+  // Home stays pinned first; ids missing from the list keep their tree order.
+  void SetProjectOrder(const QStringList& order_ids);
   void FocusSearch();
   void SetSessionDensity(SessionListDensity density);
   SessionListDensity session_density() const { return session_density_; }
@@ -88,6 +91,7 @@ class Sidebar : public QWidget {
   void paintEvent(QPaintEvent* event) override;
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
+  void mouseReleaseEvent(QMouseEvent* event) override;
   void wheelEvent(QWheelEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
   void leaveEvent(QEvent* event) override;
@@ -106,6 +110,10 @@ class Sidebar : public QWidget {
   };
 
   void RebuildHitRects();
+  void ApplyProjectOrder();
+  QString CurrentProjectForSession(const QString& session_id) const;
+  bool MoveTargetProject(const QString& session_id,
+                         const QString& project_id) const;
   QRectF RailRect() const;
   QRectF NewChatRect() const;
   QRectF CollapseRect() const;
@@ -171,6 +179,7 @@ class Sidebar : public QWidget {
   std::vector<int> filtered_sessions_;
 
   std::vector<ProjectNode> projects_;
+  QStringList project_order_ids_;
   bool projects_available_ = false;
   QString project_scope_ = AllProjectsId();
   QString active_project_id_;
@@ -182,6 +191,12 @@ class Sidebar : public QWidget {
   std::vector<ProjectRect> project_rects_;
   std::vector<RowRect> chip_rects_;
   std::vector<std::pair<QString, qreal>> section_headers_;
+  // Session pointer drag: a press on a session row arms it, movement resolves
+  // a project row from the clipped hit rects, release commits the move.
+  QString drag_session_id_;
+  QPointF drag_press_pos_;
+  bool drag_session_active_ = false;
+  QString drag_project_target_;
 };
 
 }  // namespace hermes::ui

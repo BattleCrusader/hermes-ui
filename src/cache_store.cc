@@ -376,6 +376,10 @@ QString ProjectCachePath(const QString& profile) {
   return CachePath(QStringLiteral("projects"), profile);
 }
 
+QString ModelCatalogCachePath(const QString& profile) {
+  return CachePath(QStringLiteral("models"), profile);
+}
+
 bool LoadSessionCache(const QString& profile, CachedSessionState* cache) {
   if (cache == nullptr) {
     return false;
@@ -445,6 +449,35 @@ bool SaveProjectCache(const CachedProjectState& cache, QString* error) {
   trimmed.saved_at_ms = QDateTime::currentMSecsSinceEpoch();
   return SaveJson(ProjectCachePath(cache.profile), ProjectCacheToJson(trimmed),
                   error);
+}
+
+bool LoadModelCatalogCache(const QString& profile,
+                           CachedModelCatalogState* cache) {
+  if (cache == nullptr) {
+    return false;
+  }
+  QJsonObject root;
+  if (!LoadJson(ModelCatalogCachePath(profile), &root)) {
+    return false;
+  }
+  if (root.value(QStringLiteral("version")).toInt() != kCacheVersion) {
+    return false;
+  }
+  return ModelCatalogCacheFromJson(root, cache) && cache->profile == profile;
+}
+
+bool SaveModelCatalogCache(const CachedModelCatalogState& cache,
+                           QString* error) {
+  if (cache.profile.isEmpty()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("No profile for model catalog cache");
+    }
+    return false;
+  }
+  CachedModelCatalogState trimmed = cache;
+  trimmed.saved_at_ms = QDateTime::currentMSecsSinceEpoch();
+  return SaveJson(ModelCatalogCachePath(cache.profile),
+                  ModelCatalogCacheToJson(trimmed), error);
 }
 
 QJsonObject SessionCacheToJson(const CachedSessionState& cache) {
@@ -550,6 +583,59 @@ bool ProjectCacheFromJson(const QJsonObject& root, CachedProjectState* cache) {
     ProjectNode node = ProjectNodeFromJson(value.toObject());
     if (!node.id.isEmpty()) {
       parsed.projects.tree.push_back(std::move(node));
+    }
+  }
+  *cache = std::move(parsed);
+  return true;
+}
+
+QJsonObject ModelCatalogCacheToJson(const CachedModelCatalogState& cache) {
+  QJsonObject root;
+  root.insert(QStringLiteral("version"), kCacheVersion);
+  root.insert(QStringLiteral("profile"), cache.profile);
+  root.insert(QStringLiteral("saved_at"), cache.saved_at_ms);
+  root.insert(QStringLiteral("models_loaded"), cache.models_loaded);
+  root.insert(QStringLiteral("model_catalog_serial"),
+              cache.model_catalog_serial);
+  root.insert(QStringLiteral("profile_provider"), cache.profile_provider);
+  root.insert(QStringLiteral("profile_model"), cache.profile_model);
+  QJsonArray providers;
+  for (const ModelProvider& provider : cache.providers) {
+    QJsonObject row;
+    row.insert(QStringLiteral("name"), provider.name);
+    row.insert(QStringLiteral("slug"), provider.slug);
+    row.insert(QStringLiteral("models"), StringArray(provider.models));
+    providers.push_back(row);
+  }
+  root.insert(QStringLiteral("model_providers"), providers);
+  return root;
+}
+
+bool ModelCatalogCacheFromJson(const QJsonObject& root,
+                               CachedModelCatalogState* cache) {
+  if (cache == nullptr ||
+      !root.value(QStringLiteral("model_providers")).isArray()) {
+    return false;
+  }
+  CachedModelCatalogState parsed;
+  parsed.profile = root.value(QStringLiteral("profile")).toString();
+  parsed.saved_at_ms =
+      static_cast<qint64>(root.value(QStringLiteral("saved_at")).toDouble());
+  parsed.models_loaded = root.value(QStringLiteral("models_loaded")).toBool();
+  parsed.model_catalog_serial =
+      root.value(QStringLiteral("model_catalog_serial")).toInt();
+  parsed.profile_provider =
+      root.value(QStringLiteral("profile_provider")).toString();
+  parsed.profile_model = root.value(QStringLiteral("profile_model")).toString();
+  for (const QJsonValue& value :
+       root.value(QStringLiteral("model_providers")).toArray()) {
+    const QJsonObject row = value.toObject();
+    ModelProvider provider;
+    provider.name = row.value(QStringLiteral("name")).toString();
+    provider.slug = row.value(QStringLiteral("slug")).toString();
+    provider.models = ReadStringArray(row.value(QStringLiteral("models")));
+    if (!provider.slug.isEmpty()) {
+      parsed.providers.push_back(std::move(provider));
     }
   }
   *cache = std::move(parsed);
