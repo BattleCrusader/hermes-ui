@@ -128,6 +128,7 @@ class PreferencesTest : public QObject {
  private slots:
   void applyEmitsTheSelectedRoute();
   void composerControlsExposeTheSameRoute();
+  void composerStretchesAndGrowsWithMultilineInput();
   void composerHistoryBrowsesAndRestoresDraft();
   void composerHistorySkipsControlFramesAndUnwrapsSteers();
   void composerTokenMeterFormatsContextUsage();
@@ -398,6 +399,61 @@ void PreferencesTest::composerControlsExposeTheSameRoute() {
   QVERIFY(saw_set_default);
   QCOMPARE(default_provider, QStringLiteral("p1"));
   QCOMPARE(default_model, QStringLiteral("m1"));
+}
+
+void PreferencesTest::composerStretchesAndGrowsWithMultilineInput() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::Composer composer(theme);
+  composer.resize(1000, composer.height());
+  composer.show();
+  QCoreApplication::processEvents();
+  QVERIFY(composer.maximumWidth() >= 1000);
+  QCOMPARE(composer.width(), 1000);
+
+  auto* editor =
+      composer.findChild<QTextEdit*>(QStringLiteral("composerEditor"));
+  QVERIFY(editor != nullptr);
+  const int default_height = composer.height();
+  const int default_editor_height = editor->height();
+
+  composer.SetText(QStringLiteral("one line"));
+  QCoreApplication::processEvents();
+  QCOMPARE(composer.height(), default_height);
+  QCOMPARE(editor->height(), default_editor_height);
+
+  composer.SetText(QStringLiteral(
+      "line one\nline two\nline three\nline four\nline five\nline six\n"
+      "line seven\nline eight"));
+  QCoreApplication::processEvents();
+  QVERIFY(composer.height() > default_height);
+  QVERIFY(editor->height() > default_editor_height);
+  QVERIFY(editor->geometry().bottom() < composer.height());
+  QVERIFY(editor->height() >= editor->document()->size().height());
+
+  bool submitted = false;
+  QObject::connect(&composer, &hermes::ui::Composer::Submitted,
+                   [&submitted](const QString&) { submitted = true; });
+  QTest::keyClick(editor, Qt::Key_Return);
+  QVERIFY(submitted);
+  QCOMPARE(composer.height(), default_height);
+  QCOMPARE(editor->height(), default_editor_height);
+  composer.Clear();
+  QCOMPARE(composer.height(), default_height);
+
+  // A single long line wraps and grows the input too, without an explicit
+  // newline in the draft.
+  composer.resize(320, composer.height());
+  QCoreApplication::processEvents();
+  QString wrapped;
+  for (int i = 0; i < 25; ++i) {
+    wrapped += QStringLiteral("word ");
+  }
+  composer.SetText(wrapped.trimmed());
+  QCoreApplication::processEvents();
+  QVERIFY(composer.height() > default_height);
+  QVERIFY(editor->height() >= editor->document()->size().height());
+  composer.Clear();
+  QCOMPARE(composer.height(), default_height);
 }
 
 void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {

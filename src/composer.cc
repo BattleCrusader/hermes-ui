@@ -39,6 +39,7 @@
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -189,6 +190,7 @@ Composer::Composer(const Theme& theme, QWidget* parent)
   connect(editor_, &QTextEdit::textChanged, this, [this]() {
     UpdateSlashMenu();
     UpdateMentionMenu();
+    UpdateEditorHeight();
     if (!suppress_draft_changed_) {
       emit DraftChanged(editor_->toPlainText());
     }
@@ -1225,6 +1227,7 @@ void Composer::Clear() {
   // position from before the submission.
   history_cursor_ = -1;
   history_draft_.clear();
+  ResetEditorHeight();
   update();
 }
 
@@ -1259,7 +1262,7 @@ QRectF Composer::AttachmentChipRect(int index) const {
   }
   const QRectF card = CardRect();
   const QFontMetricsF metrics(theme_.UiFont(10, QFont::Normal));
-  const int top = static_cast<int>(card.top() + 16 + kEditorHeight);
+  const int top = static_cast<int>(card.top() + 16 + editor_height_);
   int left = static_cast<int>(card.left() + 14);
   const int max_right = static_cast<int>(card.right() - 18);
   const auto width_for = [&](int item) {
@@ -1299,7 +1302,7 @@ QRectF Composer::AttachmentDrawerRect() const {
   const QFontMetricsF metrics(theme_.UiFont(10, QFont::Normal));
   const qreal width = std::max<qreal>(
       34.0, metrics.horizontalAdvance(QStringLiteral("+%1").arg(hidden)) + 20);
-  return QRectF(left, card.top() + 16 + kEditorHeight, width, 20);
+  return QRectF(left, card.top() + 16 + editor_height_, width, 20);
 }
 
 void Composer::ShowAttachmentDrawer() {
@@ -1455,18 +1458,59 @@ void Composer::paintEvent(QPaintEvent* event) {
                    QStringLiteral("enter to send"));
 }
 
-void Composer::resizeEvent(QResizeEvent* event) {
-  QWidget::resizeEvent(event);
+void Composer::LayoutEditor() {
   const QRectF card = CardRect();
-  editor_->setGeometry(static_cast<int>(card.left() + 14),
-                       static_cast<int>(card.top() + 12),
-                       static_cast<int>(card.width() - 28), kEditorHeight);
+  editor_->setGeometry(
+      static_cast<int>(card.left() + 14), static_cast<int>(card.top() + 12),
+      std::max(1, static_cast<int>(card.width() - 28)), editor_height_);
   if (model_button_ != nullptr) {
     const QRectF chip = ModelChipRect();
     model_button_->setGeometry(
         QRectF(chip.left() + 1, chip.top(), chip.width() - 20, chip.height())
             .toRect());
     reasoning_button_->setGeometry(ReasoningChipRect().toRect());
+  }
+}
+
+void Composer::UpdateEditorHeight() {
+  if (editor_ == nullptr || height_syncing_) {
+    return;
+  }
+  // Measure the wrapped document at the current editor width. The text area
+  // starts one row tall and expands upward with the composer card; the action
+  // row stays pinned to the bottom.
+  const qreal document_height = editor_->document()->size().height();
+  const int wanted =
+      std::max(kEditorHeight, static_cast<int>(std::ceil(document_height)) + 4);
+  if (wanted == editor_height_) {
+    return;
+  }
+  editor_height_ = wanted;
+  const int total = kComposerHeight + (editor_height_ - kEditorHeight);
+  height_syncing_ = true;
+  setFixedHeight(total);
+  height_syncing_ = false;
+  LayoutEditor();
+  emit HeightChanged(total);
+}
+
+void Composer::ResetEditorHeight() {
+  if (editor_height_ == kEditorHeight) {
+    return;
+  }
+  editor_height_ = kEditorHeight;
+  height_syncing_ = true;
+  setFixedHeight(kComposerHeight);
+  height_syncing_ = false;
+  LayoutEditor();
+  emit HeightChanged(kComposerHeight);
+}
+
+void Composer::resizeEvent(QResizeEvent* event) {
+  QWidget::resizeEvent(event);
+  LayoutEditor();
+  if (!height_syncing_) {
+    UpdateEditorHeight();
   }
 }
 
@@ -1516,6 +1560,7 @@ void Composer::Submit() {
   attachment_thumbnails_.clear();
   history_cursor_ = -1;
   history_draft_.clear();
+  ResetEditorHeight();
   update();
 }
 

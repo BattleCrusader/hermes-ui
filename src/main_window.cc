@@ -502,13 +502,11 @@ void MainWindow::BuildUi() {
   composer_host_ = new QWidget(chat_column);
   QWidget* composer_host = composer_host_;
   auto* composer_layout = new QHBoxLayout(composer_host);
-  composer_layout->setContentsMargins(24, 0, 24, 12);
+  composer_layout->setContentsMargins(0, 0, 0, 12);
   composer_layout->setSpacing(0);
-    composer_ = new Composer(theme_, composer_host);
+  composer_ = new Composer(theme_, composer_host);
   composer_->SetHiddenModels(
       ParseHiddenModels(NativePref(QStringLiteral("native.model_visibility"))));
-  composer_->setMaximumWidth(780);
-  composer_->setMinimumWidth(460);
   composer_->on_stop = [this]() { StopActiveSession(); };
   composer_->on_model_selected = [this](const QString& provider,
                                         const QString& model) {
@@ -536,9 +534,7 @@ void MainWindow::BuildUi() {
   composer_->on_reasoning_selected = [this](const QString& effort) {
     supervisor_.SetReasoning(supervisor_.active_index(), effort);
   };
-  composer_layout->addStretch(1);
-  composer_layout->addWidget(composer_, 0);
-  composer_layout->addStretch(1);
+  composer_layout->addWidget(composer_, 1);
   composer_host->setFixedHeight(128);
   QObject::connect(composer_, &Composer::HeightChanged, composer_host,
                    [composer_host](int height) {

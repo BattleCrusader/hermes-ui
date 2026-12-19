@@ -199,9 +199,16 @@ class Composer : public QWidget {
   void ShowAttachmentDrawer();
   QPixmap AttachmentThumbnail(const QString& path);
   void UpdateEditorStyle();
+  void LayoutEditor();
+  void UpdateEditorHeight();
+  void ResetEditorHeight();
 
   Theme theme_;
   QTextEdit* editor_ = nullptr;
+  // Height of the text area inside the card. Grows with wrapped content and
+  // resets to the one-row default after a submission.
+  int editor_height_ = 40;
+  bool height_syncing_ = false;
   QPushButton* model_button_ = nullptr;
   QPushButton* reasoning_button_ = nullptr;
   QString model_label_ = QStringLiteral("model");

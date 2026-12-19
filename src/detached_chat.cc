@@ -27,15 +27,14 @@ DetachedChatWindow::DetachedChatWindow(const Theme& theme, QWidget* parent)
 
   auto* composer_host = new QWidget(this);
   auto* composer_layout = new QVBoxLayout(composer_host);
-  composer_layout->setContentsMargins(24, 0, 24, 8);
+  composer_layout->setContentsMargins(0, 0, 0, 8);
   composer_layout->setSpacing(4);
   status_ = new QLabel(composer_host);
   status_->setObjectName(QStringLiteral("detachedChatStatus"));
   status_->setVisible(false);
   composer_layout->addWidget(status_);
   composer_ = new Composer(theme_, composer_host);
-  composer_->setMaximumWidth(780);
-  composer_layout->addWidget(composer_, 0, Qt::AlignHCenter);
+  composer_layout->addWidget(composer_, 1);
   composer_host->setFixedHeight(144);
   QObject::connect(composer_, &Composer::HeightChanged, composer_host,
                    [composer_host](int height) {
