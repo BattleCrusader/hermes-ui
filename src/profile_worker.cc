@@ -5070,8 +5070,7 @@ void ProfileWorker::OnSocketEvent(const QString& type,
   }
 
   if (type == QStringLiteral("message.start")) {
-    const QString turn_id =
-        payload.value(QStringLiteral("turn_id")).toString();
+    const QString turn_id = payload.value(QStringLiteral("turn_id")).toString();
     std::lock_guard<std::mutex> lock(mutex_);
     if (FindAssistantSegment(&state_.messages, turn_id, 0) != nullptr) {
       // A replayed start for an already-painted turn must not add a second
@@ -5127,11 +5126,10 @@ void ProfileWorker::OnSocketEvent(const QString& type,
   if (type == QStringLiteral("message.delta")) {
     const QJsonValue segment_value = payload.value(QStringLiteral("segment"));
     const QJsonValue offset_value = payload.value(QStringLiteral("offset"));
-    AppendAssistantDelta(
-        payload.value(QStringLiteral("text")).toString(),
-        payload.value(QStringLiteral("turn_id")).toString(),
-        segment_value.isDouble() ? segment_value.toInt() : -1,
-        offset_value.isDouble() ? offset_value.toInt() : -1);
+    AppendAssistantDelta(payload.value(QStringLiteral("text")).toString(),
+                         payload.value(QStringLiteral("turn_id")).toString(),
+                         segment_value.isDouble() ? segment_value.toInt() : -1,
+                         offset_value.isDouble() ? offset_value.toInt() : -1);
     return;
   }
 
@@ -5176,10 +5174,9 @@ void ProfileWorker::OnSocketEvent(const QString& type,
             ? (error.isEmpty() ? QStringLiteral("The turn failed") : error)
             : QString();
     const QString body = failed && text.trimmed().isEmpty() ? failure : text;
-    CompleteAssistant(body, failure,
-                      payload.value(QStringLiteral("admission_id")).toString(),
-                      payload.value(QStringLiteral("response_previewed"))
-                          .toBool());
+    CompleteAssistant(
+        body, failure, payload.value(QStringLiteral("admission_id")).toString(),
+        payload.value(QStringLiteral("response_previewed")).toBool());
     return;
   }
 
@@ -6083,8 +6080,8 @@ void ProfileWorker::CompleteAssistant(const QString& text,
     if (target == nullptr && response_previewed && !text.trimmed().isEmpty()) {
       // The final reply is the same model response that was already sealed as
       // an interim segment; settle onto it instead of painting it twice.
-      for (auto it = state_.messages.rbegin();
-           it != state_.messages.rend(); ++it) {
+      for (auto it = state_.messages.rbegin(); it != state_.messages.rend();
+           ++it) {
         if (it->role == MessageRole::kUser) {
           break;
         }
