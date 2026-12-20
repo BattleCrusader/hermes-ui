@@ -5070,7 +5070,21 @@ void ProfileWorker::OnSocketEvent(const QString& type,
   }
 
   if (type == QStringLiteral("message.start")) {
+    const QString turn_id =
+        payload.value(QStringLiteral("turn_id")).toString();
     std::lock_guard<std::mutex> lock(mutex_);
+    if (FindAssistantSegment(&state_.messages, turn_id, 0) != nullptr) {
+      // A replayed start for an already-painted turn must not add a second
+      // assistant bubble; keep the live claim and let identity upsert deltas.
+      state_.running = true;
+      state_.running_session_id = state_.selected_session_id;
+      if (state_.status_text != QStringLiteral("stopping")) {
+        state_.status_text = QStringLiteral("working");
+      }
+      NoteActivityLocked();
+      MaybePublishLocked();
+      return;
+    }
     // A queue drain can start the turn a beat before the pending snapshot
     // lands. Flush the row the snapshot dropped so the user sees the prompt
     // above this assistant message.
@@ -5098,6 +5112,9 @@ void ProfileWorker::OnSocketEvent(const QString& type,
     message.author = QStringLiteral("Hermes");
     message.timestamp = QDateTime::currentDateTime();
     message.streaming = true;
+    message.reply_turn_id = turn_id;
+    message.reply_segment = turn_id.isEmpty() ? -1 : 0;
+    message.reply_offset = turn_id.isEmpty() ? -1 : 0;
     MessageBlock paragraph;
     paragraph.kind = BlockKind::kParagraph;
     message.blocks.push_back(std::move(paragraph));
@@ -5108,7 +5125,13 @@ void ProfileWorker::OnSocketEvent(const QString& type,
   }
 
   if (type == QStringLiteral("message.delta")) {
-    AppendAssistantDelta(payload.value(QStringLiteral("text")).toString());
+    const QJsonValue segment_value = payload.value(QStringLiteral("segment"));
+    const QJsonValue offset_value = payload.value(QStringLiteral("offset"));
+    AppendAssistantDelta(
+        payload.value(QStringLiteral("text")).toString(),
+        payload.value(QStringLiteral("turn_id")).toString(),
+        segment_value.isDouble() ? segment_value.toInt() : -1,
+        offset_value.isDouble() ? offset_value.toInt() : -1);
     return;
   }
 
@@ -5129,16 +5152,17 @@ void ProfileWorker::OnSocketEvent(const QString& type,
   }
 
   if (type == QStringLiteral("message.interim")) {
+    const QString text = payload.value(QStringLiteral("text")).toString();
+    const QString turn_id = payload.value(QStringLiteral("turn_id")).toString();
+    const QJsonValue segment_value = payload.value(QStringLiteral("segment"));
+    const int segment = segment_value.isDouble() ? segment_value.toInt() : -1;
     std::lock_guard<std::mutex> lock(mutex_);
-    ChatMessage message;
-    message.role = MessageRole::kAssistant;
-    message.author = QStringLiteral("Hermes");
-    message.timestamp = QDateTime::currentDateTime();
-    message.blocks =
-        ParseMarkdown(payload.value(QStringLiteral("text")).toString());
-    state_.messages.push_back(std::move(message));
-    NoteActivityLocked();
-    PublishLocked();
+    if (ChatMessage* interim =
+            ApplyAssistantInterim(&state_.messages, text, turn_id, segment)) {
+      ReparseStreamingLocked(interim);
+      NoteActivityLocked();
+      PublishLocked();
+    }
     return;
   }
 
@@ -5153,7 +5177,9 @@ void ProfileWorker::OnSocketEvent(const QString& type,
             : QString();
     const QString body = failed && text.trimmed().isEmpty() ? failure : text;
     CompleteAssistant(body, failure,
-                      payload.value(QStringLiteral("admission_id")).toString());
+                      payload.value(QStringLiteral("admission_id")).toString(),
+                      payload.value(QStringLiteral("response_previewed"))
+                          .toBool());
     return;
   }
 
@@ -5928,25 +5954,18 @@ void ProfileWorker::ReparseStreamingLocked(ChatMessage* message) {
   }
 }
 
-void ProfileWorker::AppendAssistantDelta(const QString& text) {
+void ProfileWorker::AppendAssistantDelta(const QString& text,
+                                         const QString& turn_id, int segment,
+                                         int offset) {
   if (text.isEmpty()) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  ChatMessage* target = StreamingAssistantLocked();
+  ChatMessage* target =
+      ApplyAssistantDelta(&state_.messages, text, turn_id, segment, offset);
   if (target == nullptr) {
-    ChatMessage message;
-    message.role = MessageRole::kAssistant;
-    message.author = QStringLiteral("Hermes");
-    message.timestamp = QDateTime::currentDateTime();
-    message.streaming = true;
-    MessageBlock paragraph;
-    paragraph.kind = BlockKind::kParagraph;
-    message.blocks.push_back(std::move(paragraph));
-    state_.messages.push_back(std::move(message));
-    target = &state_.messages.back();
+    return;
   }
-  target->raw_text += text;
   // Re-parse while the answer is still arriving so headings, lists and fenced
   // code appear as blocks instead of landing all at once on completion.
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -6018,7 +6037,8 @@ void ProfileWorker::AppendMoaReasoning(const QString& text, bool replace) {
 
 void ProfileWorker::CompleteAssistant(const QString& text,
                                       const QString& failure,
-                                      const QString& admission_id) {
+                                      const QString& admission_id,
+                                      bool response_previewed) {
   const bool error = !failure.isEmpty();
   bool superseded = false;
   {
@@ -6058,6 +6078,21 @@ void ProfileWorker::CompleteAssistant(const QString& text,
       if (it->streaming) {
         target = &(*it);
         break;
+      }
+    }
+    if (target == nullptr && response_previewed && !text.trimmed().isEmpty()) {
+      // The final reply is the same model response that was already sealed as
+      // an interim segment; settle onto it instead of painting it twice.
+      for (auto it = state_.messages.rbegin();
+           it != state_.messages.rend(); ++it) {
+        if (it->role == MessageRole::kUser) {
+          break;
+        }
+        if (it->role == MessageRole::kAssistant &&
+            it->raw_text.trimmed() == text.trimmed()) {
+          target = &(*it);
+          break;
+        }
       }
     }
     if (target == nullptr && superseded) {

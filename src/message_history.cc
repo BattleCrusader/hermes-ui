@@ -284,6 +284,12 @@ void PreserveLiveAssistant(std::vector<ChatMessage>* hydrated,
     if (!SameAssistant(candidate, *assistant)) {
       continue;
     }
+    if (candidate.reply_turn_id.isEmpty() &&
+        !assistant->reply_turn_id.isEmpty()) {
+      candidate.reply_turn_id = assistant->reply_turn_id;
+      candidate.reply_segment = assistant->reply_segment;
+      candidate.reply_offset = assistant->reply_offset;
+    }
     if (candidate.reasoning.trimmed().isEmpty()) {
       candidate.reasoning = assistant->reasoning;
       candidate.reasoning_streaming = false;
@@ -357,6 +363,161 @@ void PreservePendingUserMessages(std::vector<ChatMessage>* hydrated,
     }
   }
   hydrated->push_back(*pending);
+}
+
+ChatMessage* FindAssistantSegment(std::vector<ChatMessage>* messages,
+                                  const QString& turn_id, int segment) {
+  if (messages == nullptr || turn_id.isEmpty() || segment < 0) {
+    return nullptr;
+  }
+  for (auto it = messages->rbegin(); it != messages->rend(); ++it) {
+    if (it->role == MessageRole::kAssistant && it->reply_turn_id == turn_id &&
+        it->reply_segment == segment) {
+      return &(*it);
+    }
+  }
+  return nullptr;
+}
+
+namespace {
+
+ChatMessage* LastStreamingAssistant(std::vector<ChatMessage>* messages) {
+  for (auto it = messages->rbegin(); it != messages->rend(); ++it) {
+    if (it->role == MessageRole::kUser) {
+      break;
+    }
+    if (it->role == MessageRole::kAssistant && it->streaming) {
+      return &(*it);
+    }
+  }
+  return nullptr;
+}
+
+void SetPlainParagraph(ChatMessage* message) {
+  message->blocks.clear();
+  MessageBlock paragraph;
+  paragraph.kind = BlockKind::kParagraph;
+  message->blocks.push_back(std::move(paragraph));
+}
+
+}  // namespace
+
+ChatMessage* ApplyAssistantDelta(std::vector<ChatMessage>* messages,
+                                 const QString& text, const QString& turn_id,
+                                 int segment, int offset) {
+  if (messages == nullptr || text.isEmpty()) {
+    return nullptr;
+  }
+  ChatMessage* target = FindAssistantSegment(messages, turn_id, segment);
+  if (target == nullptr) {
+    ChatMessage* streaming = LastStreamingAssistant(messages);
+    if (streaming != nullptr &&
+        (turn_id.isEmpty() ||
+         (streaming->reply_turn_id.isEmpty() && segment >= 0))) {
+      if (!turn_id.isEmpty()) {
+        streaming->reply_turn_id = turn_id;
+        streaming->reply_segment = segment;
+      }
+      target = streaming;
+    }
+  }
+  if (target == nullptr) {
+    ChatMessage message;
+    message.role = MessageRole::kAssistant;
+    message.author = QStringLiteral("Hermes");
+    message.timestamp = QDateTime::currentDateTime();
+    message.streaming = true;
+    message.reply_turn_id = turn_id;
+    message.reply_segment = segment;
+    MessageBlock paragraph;
+    paragraph.kind = BlockKind::kParagraph;
+    message.blocks.push_back(std::move(paragraph));
+    messages->push_back(std::move(message));
+    target = &messages->back();
+  } else if (!turn_id.isEmpty() && target->reply_turn_id.isEmpty()) {
+    target->reply_turn_id = turn_id;
+    target->reply_segment = segment;
+  }
+  if (!turn_id.isEmpty() && segment >= 0 && !target->streaming) {
+    // A sealed or completed segment must not be reopened by a late replay.
+    return nullptr;
+  }
+  QString incoming = text;
+  if (offset >= 0) {
+    const int applied = target->raw_text.size();
+    if (offset < applied) {
+      const int overlap = std::min<int>(incoming.size(), applied - offset);
+      if (overlap >= incoming.size()) {
+        target->reply_offset = std::max(
+            target->reply_offset, offset + static_cast<int>(incoming.size()));
+        return nullptr;
+      }
+      incoming.remove(0, overlap);
+    }
+    target->reply_offset = offset + static_cast<int>(text.size());
+  } else {
+    target->reply_offset = target->raw_text.size() + incoming.size();
+  }
+  target->raw_text += incoming;
+  target->streaming = true;
+  return target;
+}
+
+ChatMessage* ApplyAssistantInterim(std::vector<ChatMessage>* messages,
+                                   const QString& text, const QString& turn_id,
+                                   int segment) {
+  if (messages == nullptr) {
+    return nullptr;
+  }
+  int start = 0;
+  while (start < text.size() && text.at(start).isSpace()) {
+    ++start;
+  }
+  const QString body = text.mid(start);
+  if (body.trimmed().isEmpty()) {
+    return nullptr;
+  }
+  ChatMessage* target = FindAssistantSegment(messages, turn_id, segment);
+  if (target == nullptr) {
+    ChatMessage* streaming = LastStreamingAssistant(messages);
+    if (streaming != nullptr && streaming->reply_turn_id.isEmpty()) {
+      if (!turn_id.isEmpty()) {
+        streaming->reply_turn_id = turn_id;
+        streaming->reply_segment = segment;
+      }
+      target = streaming;
+    }
+  }
+  if (target == nullptr) {
+    ChatMessage message;
+    message.role = MessageRole::kAssistant;
+    message.author = QStringLiteral("Hermes");
+    message.timestamp = QDateTime::currentDateTime();
+    message.raw_text = body;
+    message.reply_turn_id = turn_id;
+    message.reply_segment = segment;
+    message.reply_offset = body.size();
+    SetPlainParagraph(&message);
+    messages->push_back(std::move(message));
+    return &messages->back();
+  }
+  if (!turn_id.isEmpty() && target->reply_turn_id.isEmpty()) {
+    target->reply_turn_id = turn_id;
+    target->reply_segment = segment;
+  }
+  int raw_start = 0;
+  while (raw_start < target->raw_text.size() &&
+         target->raw_text.at(raw_start).isSpace()) {
+    ++raw_start;
+  }
+  if (target->raw_text.mid(raw_start) != body) {
+    target->raw_text = body;
+    SetPlainParagraph(target);
+  }
+  target->streaming = false;
+  target->reasoning_streaming = false;
+  target->reply_offset = target->raw_text.size();
+  return target;
 }
 
 }  // namespace hermes::ui

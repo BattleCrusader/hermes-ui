@@ -297,7 +297,8 @@ class ProfileWorker : public QObject {
   void AppendToolRow(const QString& id, const QString& name,
                      const QString& detail);
   void UpdateToolRow(const QString& id, const QString& detail);
-  void AppendAssistantDelta(const QString& text);
+  void AppendAssistantDelta(const QString& text, const QString& turn_id,
+                            int segment, int offset);
   void AppendUserPromptLocked(const QString& text,
                               const QString& local_bubble_id = {},
                               bool begin_turn = true);
@@ -318,7 +319,7 @@ class ProfileWorker : public QObject {
   ChatMessage* StreamingAssistantLocked();
   void ReparseStreamingLocked(ChatMessage* message);
   void CompleteAssistant(const QString& text, const QString& failure,
-                         const QString& admission_id);
+                         const QString& admission_id, bool response_previewed);
   void PublishLocked();
   void MaybePublishLocked();
   // Arm the stop deadline for the chat on screen. Caller holds mutex_.

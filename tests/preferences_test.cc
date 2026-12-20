@@ -191,6 +191,7 @@ class PreferencesTest : public QObject {
   void cdpClientDiscoversHttpAndAttachesBrowserTarget();
   void browserAutomationDialogSurfacesControls();
   void historyHydratesAndPreservesDisplayReasoning();
+  void assistantReplySegmentsUpsertInsteadOfDuplicating();
   void cacheKeyDigestRetainsNothing();
 };
 
@@ -4754,6 +4755,97 @@ void PreferencesTest::historyHydratesAndPreservesDisplayReasoning() {
   std::vector<ChatMessage> stale{completed_user, much_newer};
   PreserveLiveAssistant(&stale, {completed_user, completed});
   QCOMPARE(stale.size(), std::size_t{2});
+}
+
+void PreferencesTest::assistantReplySegmentsUpsertInsteadOfDuplicating() {
+  using hermes::ui::ApplyAssistantDelta;
+  using hermes::ui::ApplyAssistantInterim;
+  using hermes::ui::ChatMessage;
+  using hermes::ui::FindAssistantSegment;
+  using hermes::ui::MessageRole;
+  using hermes::ui::PreserveLiveAssistant;
+
+  ChatMessage user;
+  user.role = MessageRole::kUser;
+  user.raw_text = QStringLiteral("question");
+  ChatMessage live;
+  live.role = MessageRole::kAssistant;
+  live.author = QStringLiteral("Hermes");
+  live.timestamp = QDateTime::currentDateTime();
+  live.streaming = true;
+  live.reply_turn_id = QStringLiteral("turn-1");
+  live.reply_segment = 0;
+  live.reply_offset = 0;
+  live.raw_text = QStringLiteral("Good");
+  std::vector<ChatMessage> messages{user, live};
+
+  ApplyAssistantDelta(&messages, QStringLiteral(" morning."), "turn-1", 0, 4);
+  QCOMPARE(messages.size(), std::size_t{2});
+  QCOMPARE(messages.back().raw_text, QStringLiteral("Good morning."));
+  // A replayed delta range is dropped instead of appending a second copy.
+  QVERIFY(ApplyAssistantDelta(&messages, QStringLiteral(" morning."), "turn-1",
+                              0, 4) == nullptr);
+  QVERIFY(ApplyAssistantDelta(&messages, QStringLiteral("Good morning."),
+                              "turn-1", 0, 0) == nullptr);
+  QCOMPARE(messages.size(), std::size_t{2});
+  QCOMPARE(messages.back().raw_text, QStringLiteral("Good morning."));
+
+  // `message.interim` seals the streamed commentary in place; it must not add
+  // a duplicate assistant bubble next to the live one.
+  ApplyAssistantInterim(&messages, "Good morning, here is the answer.",
+                        "turn-1", 0);
+  QCOMPARE(messages.size(), std::size_t{2});
+  QVERIFY(!messages.back().streaming);
+  QCOMPARE(messages.back().raw_text,
+           QStringLiteral("Good morning, here is the answer."));
+  const int sealed_size = messages.back().raw_text.size();
+  QVERIFY(ApplyAssistantDelta(&messages, QStringLiteral(" late"), "turn-1", 0,
+                              sealed_size) == nullptr);
+  QCOMPARE(messages.size(), std::size_t{2});
+
+  // The post-tool segment gets its own bubble and its replay is deduped too.
+  ApplyAssistantDelta(&messages, QStringLiteral("\n\nAll clear."), "turn-1", 1,
+                      0);
+  QCOMPARE(messages.size(), std::size_t{3});
+  QVERIFY(messages.back().streaming);
+  QCOMPARE(messages.back().raw_text, QStringLiteral("\n\nAll clear."));
+  QVERIFY(ApplyAssistantDelta(&messages, QStringLiteral("\n\nAll clear."),
+                              "turn-1", 1, 0) == nullptr);
+  QCOMPARE(messages.size(), std::size_t{3});
+  QVERIFY(FindAssistantSegment(&messages, "turn-1", 0) != nullptr);
+
+  // A non-streamed interim with no message.start still creates one row, and
+  // a replayed interim updates it instead of stacking another.
+  std::vector<ChatMessage> non_streamed;
+  ApplyAssistantInterim(&non_streamed, QStringLiteral("Checking notes."),
+                        QStringLiteral("turn-2"), 0);
+  ApplyAssistantInterim(&non_streamed, QStringLiteral("Checking notes."),
+                        QStringLiteral("turn-2"), 0);
+  QCOMPARE(non_streamed.size(), std::size_t{1});
+  QVERIFY(!non_streamed.front().streaming);
+
+  // Older gateways without turn/segment stamps keep streaming into one row.
+  std::vector<ChatMessage> unstamped;
+  ApplyAssistantDelta(&unstamped, QStringLiteral("Hi"), QString(), -1, -1);
+  ApplyAssistantDelta(&unstamped, QStringLiteral(" there"), QString(), -1, -1);
+  QCOMPARE(unstamped.size(), std::size_t{1});
+  QCOMPARE(unstamped.front().raw_text, QStringLiteral("Hi there"));
+
+  // Hydration carries the identity so a reconnect replay after the row lands
+  // still finds it instead of starting another turn.
+  ChatMessage hydrated;
+  hydrated.row_id = 42;
+  hydrated.role = MessageRole::kAssistant;
+  hydrated.timestamp = live.timestamp;
+  hydrated.raw_text = QStringLiteral("Final answer.");
+  ChatMessage completed = hydrated;
+  completed.row_id = 0;
+  completed.reply_turn_id = QStringLiteral("turn-3");
+  completed.reply_segment = 1;
+  std::vector<ChatMessage> hydrated_rows{hydrated};
+  PreserveLiveAssistant(&hydrated_rows, {completed});
+  QCOMPARE(hydrated_rows.front().reply_turn_id, QStringLiteral("turn-3"));
+  QCOMPARE(hydrated_rows.front().reply_segment, 1);
 }
 
 void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {

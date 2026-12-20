@@ -61,6 +61,27 @@ void PreserveLiveAssistant(std::vector<ChatMessage>* hydrated,
 void PreservePendingUserMessages(std::vector<ChatMessage>* hydrated,
                                  const std::vector<ChatMessage>& live);
 
+// Returns the live assistant segment identified by the gateway's
+// `turn_id`/`segment` stamp, or nullptr when no segment has that identity.
+ChatMessage* FindAssistantSegment(std::vector<ChatMessage>* messages,
+                                  const QString& turn_id, int segment);
+
+// Applies one streamed delta to its stamped segment. Replayed deltas whose
+// UTF-16 range is already present are dropped, and a delta for a sealed
+// segment is ignored. Returns the changed message, or nullptr when the frame
+// added no text.
+ChatMessage* ApplyAssistantDelta(std::vector<ChatMessage>* messages,
+                                 const QString& text, const QString& turn_id,
+                                 int segment, int offset);
+
+// Seals the current reply segment at `message.interim`: the authoritative
+// interim body syncs onto the streaming message and closes it, so post-tool
+// segments start a fresh assistant bubble instead of duplicating this one.
+// Returns the sealed message.
+ChatMessage* ApplyAssistantInterim(std::vector<ChatMessage>* messages,
+                                   const QString& text, const QString& turn_id,
+                                   int segment);
+
 }  // namespace hermes::ui
 
 #endif  // HERMES_UI_MESSAGE_HISTORY_H_

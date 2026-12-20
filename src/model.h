@@ -113,6 +113,13 @@ struct ChatMessage {
   // Source markdown for a streaming answer. Blocks are re-parsed from this on
   // a timer so tables/code/lists appear while the answer is still arriving.
   QString raw_text;
+  // Wire identity for a streamed reply segment (`message.start`/`delta`/
+  // `interim`). A replayed or superseded frame is upserted by this identity
+  // instead of painting a second copy beside the original.
+  QString reply_turn_id;
+  int reply_segment = -1;
+  // Next UTF-16 offset expected in the segment; -1 for unstamped rows.
+  int reply_offset = -1;
   // Wall-clock seconds for a completed live turn, mirroring the desktop's
   // one-shot `durationS` metadata. Hydrated history rows leave this at -1.
   double duration_secs = -1;
