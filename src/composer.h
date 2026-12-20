@@ -183,6 +183,8 @@ class Composer : public QWidget {
   std::vector<SlashCommand> slash_commands_;
   QRectF ModelChipRect() const;
   QRectF ReasoningChipRect() const;
+  QRectF ProviderChipRect() const;
+  bool ShowEnterHint() const;
   void UpdateChipStyles();
   void ShowModelMenu();
   void UpdateModelChip();
@@ -211,6 +213,7 @@ class Composer : public QWidget {
   bool height_syncing_ = false;
   QPushButton* model_button_ = nullptr;
   QPushButton* reasoning_button_ = nullptr;
+  QPushButton* provider_button_ = nullptr;
   QString model_label_ = QStringLiteral("model");
   QString provider_;
   QString reasoning_ = QStringLiteral("medium");

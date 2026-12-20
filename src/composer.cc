@@ -157,8 +157,18 @@ Composer::Composer(const Theme& theme, QWidget* parent)
   reasoning_button_->setCursor(Qt::PointingHandCursor);
   connect(reasoning_button_, &QPushButton::clicked, this,
           [this]() { ShowReasoningMenu(); });
+
+  provider_button_ = new QPushButton(this);
+  provider_button_->setObjectName(QStringLiteral("providerPill"));
+  provider_button_->setAccessibleName(QStringLiteral("Provider"));
+  provider_button_->setFlat(true);
+  provider_button_->setCursor(Qt::PointingHandCursor);
+  connect(provider_button_, &QPushButton::clicked, this,
+          [this]() { ShowModelMenu(); });
+
   model_button_->setText(model_label_);
   reasoning_button_->setText(reasoning_);
+  UpdateModelChip();
   UpdateChipStyles();
   slash_commands_ = SlashCommandCatalog();
 
@@ -967,6 +977,7 @@ void Composer::SetReasoning(const QString& effort) {
     reasoning_button_->setToolTip(
         QStringLiteral("Reasoning effort: %1").arg(effort));
   }
+  LayoutEditor();
   update();
 }
 
@@ -1086,7 +1097,8 @@ void Composer::ShowReasoningMenu() {
 }
 
 void Composer::UpdateChipStyles() {
-  if (model_button_ == nullptr || reasoning_button_ == nullptr) {
+  if (model_button_ == nullptr || reasoning_button_ == nullptr ||
+      provider_button_ == nullptr) {
     return;
   }
   const QString common = QStringLiteral(
@@ -1105,6 +1117,14 @@ void Composer::UpdateChipStyles() {
                      "border-radius: 10px; padding: 0 8px; } "
                      "QPushButton:hover { background: %3; }")
           .arg(pill.name(), theme_.text_secondary.name(), pill_hover.name()));
+  const QColor provider_pill = Mix(theme_.surface, theme_.accent, 0.10);
+  const QColor provider_hover = Mix(theme_.surface, theme_.accent, 0.18);
+  provider_button_->setStyleSheet(
+      common + QStringLiteral("QPushButton { background: %1; color: %2; "
+                              "border-radius: 10px; padding: 0 8px; } "
+                              "QPushButton:hover { background: %3; }")
+                   .arg(provider_pill.name(), theme_.accent.name(),
+                        provider_hover.name()));
 }
 
 void Composer::SetTheme(const Theme& theme) {
@@ -1186,9 +1206,19 @@ void Composer::UpdateModelChip() {
       provider.isEmpty()
           ? model_label_
           : QStringLiteral("%1 \u00b7 %2").arg(provider, model_label_);
+  if (provider_button_ != nullptr) {
+    provider_button_->setText(
+        provider.isEmpty() ? QStringLiteral("Profile default") : provider);
+    provider_button_->setToolTip(
+        QStringLiteral("Provider: %1 \u2014 click to change provider or model")
+            .arg(provider.isEmpty() ? QStringLiteral("profile default")
+                                    : provider));
+    provider_button_->setAccessibleDescription(route);
+  }
   model_button_->setToolTip(
       QStringLiteral("%1 \u2014 click to change provider or model").arg(route));
   model_button_->setAccessibleDescription(route);
+  LayoutEditor();
 }
 
 void Composer::SetSlashCommands(std::vector<SlashCommand> commands) {
@@ -1347,15 +1377,45 @@ void Composer::RemoveAttachment(int index) {
   update();
 }
 
+QRectF Composer::ProviderChipRect() const {
+  if (provider_button_ == nullptr || provider_button_->text().isEmpty()) {
+    return QRectF();
+  }
+  const qreal action_bottom = CardRect().bottom() - 10;
+  const QFontMetricsF metrics(theme_.UiFont(11, QFont::DemiBold));
+  const qreal width = std::max<qreal>(
+      54, metrics.horizontalAdvance(provider_button_->text()) + 22);
+  return QRectF(VoiceRect().right() + 8, action_bottom - kSendSize + 3, width,
+                20);
+}
+
 QRectF Composer::ModelChipRect() const {
   const qreal action_bottom = CardRect().bottom() - 10;
-  return QRectF(VoiceRect().right() + 8, action_bottom - kSendSize + 3, 156,
-                20);
+  const QRectF provider = ProviderChipRect();
+  const qreal left =
+      provider.isNull() ? VoiceRect().right() + 8 : provider.right() + 6;
+  const QFontMetricsF metrics(theme_.UiFont(11, QFont::DemiBold));
+  const qreal needed =
+      std::max<qreal>(110, metrics.horizontalAdvance(model_label_) + 38);
+  const qreal reasoning_width =
+      std::max<qreal>(64, metrics.horizontalAdvance(reasoning_) + 24);
+  const qreal right_limit = SendRect().left() - 12;
+  const qreal max_width =
+      std::max<qreal>(90, right_limit - left - 8 - reasoning_width);
+  return QRectF(left, action_bottom - kSendSize + 3,
+                std::min(needed, max_width), 20);
 }
 
 QRectF Composer::ReasoningChipRect() const {
   const QRectF model = ModelChipRect();
-  return QRectF(model.right() + 8, model.top(), 78, model.height());
+  const QFontMetricsF metrics(theme_.UiFont(11, QFont::DemiBold));
+  const qreal width =
+      std::max<qreal>(64, metrics.horizontalAdvance(reasoning_) + 24);
+  return QRectF(model.right() + 8, model.top(), width, model.height());
+}
+
+bool Composer::ShowEnterHint() const {
+  return SendRect().left() - ReasoningChipRect().right() >= 120;
 }
 
 void Composer::paintEvent(QPaintEvent* event) {
@@ -1453,9 +1513,11 @@ void Composer::paintEvent(QPaintEvent* event) {
 
   painter.setFont(theme_.UiFont(10, QFont::Normal));
   painter.setPen(theme_.text_tertiary);
-  painter.drawText(QRectF(send.left() - 120, send.top(), 108, send.height()),
-                   Qt::AlignVCenter | Qt::AlignRight,
-                   QStringLiteral("enter to send"));
+  if (ShowEnterHint()) {
+    painter.drawText(QRectF(send.left() - 120, send.top(), 108, send.height()),
+                     Qt::AlignVCenter | Qt::AlignRight,
+                     QStringLiteral("enter to send"));
+  }
 }
 
 void Composer::LayoutEditor() {
@@ -1463,6 +1525,13 @@ void Composer::LayoutEditor() {
   editor_->setGeometry(
       static_cast<int>(card.left() + 14), static_cast<int>(card.top() + 12),
       std::max(1, static_cast<int>(card.width() - 28)), editor_height_);
+  if (provider_button_ != nullptr) {
+    const QRectF provider = ProviderChipRect();
+    provider_button_->setVisible(!provider.isNull());
+    if (!provider.isNull()) {
+      provider_button_->setGeometry(provider.toRect());
+    }
+  }
   if (model_button_ != nullptr) {
     const QRectF chip = ModelChipRect();
     model_button_->setGeometry(

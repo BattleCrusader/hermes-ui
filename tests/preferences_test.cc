@@ -360,10 +360,16 @@ void PreferencesTest::composerControlsExposeTheSameRoute() {
   auto* model = composer.findChild<QPushButton*>(QStringLiteral("modelPicker"));
   auto* reasoning =
       composer.findChild<QPushButton*>(QStringLiteral("reasoningPill"));
+  auto* provider =
+      composer.findChild<QPushButton*>(QStringLiteral("providerPill"));
   QVERIFY(model != nullptr);
   QVERIFY(reasoning != nullptr);
+  QVERIFY(provider != nullptr);
   QCOMPARE(model->text(), QStringLiteral("m1"));
   QCOMPARE(reasoning->text(), QStringLiteral("high"));
+  QCOMPARE(provider->text(), QStringLiteral("Provider One"));
+  QVERIFY(provider->geometry().right() < model->geometry().left());
+  QCOMPARE(model->geometry().top(), provider->geometry().top());
   // The switcher must name the route, not just the model: the same model id
   // can exist under several providers.
   QCOMPARE(composer.ModelSwitcherHeaderText(),
@@ -399,6 +405,15 @@ void PreferencesTest::composerControlsExposeTheSameRoute() {
   QVERIFY(saw_set_default);
   QCOMPARE(default_provider, QStringLiteral("p1"));
   QCOMPARE(default_model, QStringLiteral("m1"));
+
+  // A long model id must widen its chip instead of clipping the name, using
+  // the empty middle of the now full-width composer.
+  composer.resize(1000, composer.height());
+  composer.SetModelLabel(QStringLiteral("deepseek-v4.1-flash:1214"));
+  QCoreApplication::processEvents();
+  QVERIFY(model->width() >=
+          model->fontMetrics().horizontalAdvance(model->text()) + 10);
+  QVERIFY(model->geometry().right() < reasoning->geometry().left());
 }
 
 void PreferencesTest::composerStretchesAndGrowsWithMultilineInput() {
