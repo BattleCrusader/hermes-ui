@@ -94,6 +94,19 @@ struct GatewayNotice {
   quint64 serial = 0;
 };
 
+// One OAuth provider's auth health from `provider.auth.changed` /
+// `provider.auth.status` (`hermes_cli/provider_auth_health.py`). Only entries
+// the gateway reports as `stale` are kept: a healthy provider needs no row,
+// and `absent` (no OAuth grant at all) is not a sign-in failure.
+struct ProviderAuthHealth {
+  QString provider;
+  QString label;
+  QString reason;
+  QString detail;
+  QString cli_command;
+  double checked_at = 0.0;
+};
+
 struct ChatMessage {
   // Stable identity for tool rows; empty for ordinary messages.
   QString id;
@@ -481,6 +494,12 @@ struct ProfileSnapshot {
   // Account-wide agent notices; the newest serial drives the status bar toast.
   std::vector<GatewayNotice> gateway_notices;
   quint64 gateway_notice_serial = 0;
+  // OAuth providers the gateway reports as sign-in expired. Providers reads
+  // this list; the notice pipeline uses it to raise and clear the warning.
+  std::vector<ProviderAuthHealth> provider_auth_health;
+  quint64 provider_auth_serial = 0;
+  // Unread finished scheduled-job runs (`inbox.list`), for the sidebar badge.
+  int inbox_unread = 0;
   // `reaction` (kind "vibe") is a transient acknowledgement, not transcript
   // state. The shell flashes it once per serial.
   QString reaction_kind;

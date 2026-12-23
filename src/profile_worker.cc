@@ -13,6 +13,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -723,12 +724,12 @@ void ProfileWorker::SendPromptInternal(const QString& text,
     }
     if (!defer && !missing_session) {
       if (rewind_before_row_id > 0) {
-        auto target = std::find_if(
-            state_.messages.begin(), state_.messages.end(),
-            [rewind_before_row_id](const ChatMessage& message) {
-              return message.role == MessageRole::kUser &&
-                     message.row_id == rewind_before_row_id;
-            });
+        auto target =
+            std::find_if(state_.messages.begin(), state_.messages.end(),
+                         [rewind_before_row_id](const ChatMessage& message) {
+                           return message.role == MessageRole::kUser &&
+                                  message.row_id == rewind_before_row_id;
+                         });
         if (target != state_.messages.end()) {
           state_.messages.erase(target, state_.messages.end());
         }
@@ -766,8 +767,8 @@ void ProfileWorker::SendPromptInternal(const QString& text,
   if (defer) {
     // Keep every prompt submitted before session.create succeeds, in order.
     // The old single pending slot silently dropped all but the last one.
-    deferred_prompts_.push_back(DeferredPrompt{trimmed, visible, queued,
-                                                attachments, std::move(done)});
+    deferred_prompts_.push_back(
+        DeferredPrompt{trimmed, visible, queued, attachments, std::move(done)});
     if (need_new_session) {
       NewSession();
     }
@@ -813,9 +814,9 @@ void ProfileWorker::StartNextPromptOperation() {
       if (operation == nullptr) {
         break;
       }
-      ends_turn = ends_turn ||
-                  (operation->kind == PromptOperation::Kind::kPrompt &&
-                   !operation->queued);
+      ends_turn =
+          ends_turn || (operation->kind == PromptOperation::Kind::kPrompt &&
+                        !operation->queued);
       if (operation->done) {
         callbacks.push_back(std::move(operation->done));
       }
@@ -855,8 +856,8 @@ void ProfileWorker::SendActivePromptAttachments() {
     return;
   }
   if (socket_ == nullptr || !socket_->IsConnected()) {
-    FailActivePromptOperation(
-        QStringLiteral("Gateway socket is not connected"), false);
+    FailActivePromptOperation(QStringLiteral("Gateway socket is not connected"),
+                              false);
     return;
   }
   operation->attachment_requests.clear();
@@ -869,8 +870,7 @@ void ProfileWorker::SendActivePromptAttachments() {
     }
     const QString method = AttachmentAttachMethod(path);
     const int id = socket_->RequestRpc(
-        method,
-        BuildAttachmentAttachParams(path, operation->session_id));
+        method, BuildAttachmentAttachParams(path, operation->session_id));
     if (id >= 0) {
       operation->attachment_requests[id] =
           PromptOperation::AttachmentRequest{index, method, path};
@@ -1371,8 +1371,7 @@ void ProfileWorker::Stop() {
   for (const GatewayCall& call :
        BuildSessionStopCalls(session_id, generation)) {
     const int request_id = socket_->RequestRpc(call.method, call.params);
-    if (call.method == QStringLiteral("session.interrupt") &&
-        request_id >= 0) {
+    if (call.method == QStringLiteral("session.interrupt") && request_id >= 0) {
       pending_interrupts_.insert(request_id);
     }
   }
@@ -1450,8 +1449,7 @@ void ProfileWorker::SettleStop(const QString& session_id) {
     PublishLocked();
   }
   qInfo("stop settled profile=%s session=%.12s generation=%d",
-        qUtf8Printable(name_), qUtf8Printable(session_id),
-        settled_generation);
+        qUtf8Printable(name_), qUtf8Printable(session_id), settled_generation);
 }
 
 void ProfileWorker::Refresh() {
@@ -1460,6 +1458,15 @@ void ProfileWorker::Refresh() {
     return;
   }
   FetchSessions();
+  // The inbox is a small DB read, but it is not part of the session list: give
+  // it its own one-minute tick so the unread badge cannot drift.
+  {
+    const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
+    if (now_ms >= inbox_refresh_due_ms_) {
+      inbox_refresh_due_ms_ = now_ms + 60000;
+      FetchInbox();
+    }
+  }
   // The socket event stream is the fast path, but a dropped/detached stream
   // used to freeze the visible turn forever: the 700 ms post-turn refresh is
   // the only history read, and it may race the prompt commit. Reconcile a
@@ -1505,8 +1512,7 @@ void ProfileWorker::Refresh() {
       const QString session_id = operation->session_id;
       operation->awaiting_attach = false;
       qInfo("profile %s: giving up the attach to %.12s after %d tries",
-            qUtf8Printable(name_), qUtf8Printable(session_id),
-            attach_retries_);
+            qUtf8Printable(name_), qUtf8Printable(session_id), attach_retries_);
       attached_session_id_.clear();
       FailActivePromptOperation(
           QStringLiteral("Could not open the chat: the gateway is not "
@@ -1684,43 +1690,41 @@ namespace {
 // One session row as the list route projects it. Shared by the paged
 // session fetch, which parses every page the same way.
 std::vector<SessionSummary> ParseSessionRows(const QJsonArray& rows) {
-
-    std::vector<SessionSummary> parsed;
-    parsed.reserve(static_cast<std::size_t>(rows.size()));
-    for (const QJsonValue& value : rows) {
-      const QJsonObject row = value.toObject();
-      SessionSummary session;
-      session.id = row.value(QStringLiteral("id")).toString();
-      session.title = SessionTitle(row);
-      session.preview = row.value(QStringLiteral("preview")).toString();
-      session.source = row.value(QStringLiteral("source")).toString();
-      session.cwd = row.value(QStringLiteral("cwd")).toString();
-      session.model = row.value(QStringLiteral("model")).toString();
-      session.provider = row.value(QStringLiteral("provider")).toString();
-      session.reasoning_effort =
-          row.value(QStringLiteral("reasoning_effort")).toString();
-      session.started_at_secs = static_cast<qint64>(
-          row.value(QStringLiteral("started_at")).toDouble());
-      session.last_active_secs = static_cast<qint64>(
-          row.value(QStringLiteral("last_active")).toDouble());
-      session.message_count =
-          row.value(QStringLiteral("message_count")).toInt();
-      session.pinned = row.value(QStringLiteral("pinned")).toBool();
-      session.archived = row.value(QStringLiteral("archived")).toBool();
-      session.unread = row.value(QStringLiteral("unread")).toBool();
-      session.parent_session_id =
-          row.value(QStringLiteral("parent_session_id")).toString();
-      session.branched_from =
-          row.value(QStringLiteral("_branched_from")).toString();
-      session.reset_from = row.value(QStringLiteral("_reset_from")).toString();
-      session.continuation_kind =
-          row.value(QStringLiteral("continuation_kind")).toString();
-      session.revision = row.value(QStringLiteral("runtime_revision")).toInt();
-      if (!session.id.isEmpty()) {
-        parsed.push_back(std::move(session));
-      }
+  std::vector<SessionSummary> parsed;
+  parsed.reserve(static_cast<std::size_t>(rows.size()));
+  for (const QJsonValue& value : rows) {
+    const QJsonObject row = value.toObject();
+    SessionSummary session;
+    session.id = row.value(QStringLiteral("id")).toString();
+    session.title = SessionTitle(row);
+    session.preview = row.value(QStringLiteral("preview")).toString();
+    session.source = row.value(QStringLiteral("source")).toString();
+    session.cwd = row.value(QStringLiteral("cwd")).toString();
+    session.model = row.value(QStringLiteral("model")).toString();
+    session.provider = row.value(QStringLiteral("provider")).toString();
+    session.reasoning_effort =
+        row.value(QStringLiteral("reasoning_effort")).toString();
+    session.started_at_secs =
+        static_cast<qint64>(row.value(QStringLiteral("started_at")).toDouble());
+    session.last_active_secs = static_cast<qint64>(
+        row.value(QStringLiteral("last_active")).toDouble());
+    session.message_count = row.value(QStringLiteral("message_count")).toInt();
+    session.pinned = row.value(QStringLiteral("pinned")).toBool();
+    session.archived = row.value(QStringLiteral("archived")).toBool();
+    session.unread = row.value(QStringLiteral("unread")).toBool();
+    session.parent_session_id =
+        row.value(QStringLiteral("parent_session_id")).toString();
+    session.branched_from =
+        row.value(QStringLiteral("_branched_from")).toString();
+    session.reset_from = row.value(QStringLiteral("_reset_from")).toString();
+    session.continuation_kind =
+        row.value(QStringLiteral("continuation_kind")).toString();
+    session.revision = row.value(QStringLiteral("runtime_revision")).toInt();
+    if (!session.id.isEmpty()) {
+      parsed.push_back(std::move(session));
     }
-    return parsed;
+  }
+  return parsed;
 }
 
 }  // namespace
@@ -1960,26 +1964,25 @@ void ProfileWorker::FetchModelOptions(bool refresh) {
   // it is read off this thread: the worker keeps answering the chat while the
   // picker's list loads.
   const quint64 serial = ++model_fetch_serial_;
-  http_->GetJsonAsync(path, this,
-                     [this, serial](const GatewayHttp::Reply& reply) {
-                       if (shutting_down_ || serial != model_fetch_serial_) {
-                         return;
-                       }
-                       if (!reply.ok) {
-                         qInfo("model options profile=%s failed: %s",
-                               qUtf8Printable(name_),
-                               qUtf8Printable(reply.error));
-                         // The picker's Refresh button waits on the catalog
-                         // serial, so a failed rebuild has to end the wait too
-                         // -- otherwise it spins forever.
-                         std::lock_guard<std::mutex> lock(mutex_);
-                         ++state_.model_catalog_serial;
-                         state_.model_catalog_error = reply.error;
-                         PublishLocked();
-                         return;
-                       }
-                       ApplyModelOptions(reply.document);
-                     });
+  http_->GetJsonAsync(
+      path, this, [this, serial](const GatewayHttp::Reply& reply) {
+        if (shutting_down_ || serial != model_fetch_serial_) {
+          return;
+        }
+        if (!reply.ok) {
+          qInfo("model options profile=%s failed: %s", qUtf8Printable(name_),
+                qUtf8Printable(reply.error));
+          // The picker's Refresh button waits on the catalog
+          // serial, so a failed rebuild has to end the wait too
+          // -- otherwise it spins forever.
+          std::lock_guard<std::mutex> lock(mutex_);
+          ++state_.model_catalog_serial;
+          state_.model_catalog_error = reply.error;
+          PublishLocked();
+          return;
+        }
+        ApplyModelOptions(reply.document);
+      });
 }
 
 void ProfileWorker::ApplyModelOptions(const QJsonDocument& document) {
@@ -2202,8 +2205,7 @@ void ProfileWorker::ApplySettings(const QJsonDocument& config_doc,
   const QJsonObject schema_root = schema_doc.object();
   std::lock_guard<std::mutex> lock(mutex_);
   state_.config = config_doc.object();
-  state_.config_schema =
-      schema_root.value(QStringLiteral("fields")).toObject();
+  state_.config_schema = schema_root.value(QStringLiteral("fields")).toObject();
   state_.config_category_order =
       schema_root.value(QStringLiteral("category_order")).toArray();
   state_.config_loaded = true;
@@ -2318,6 +2320,12 @@ constexpr PageSource kPageSources[] = {
     {"about", "status", "/api/status"},
     {"update", "update", "/api/hermes/update/check"},
     {"sessions", "stats", "/api/sessions/stats"},
+    // Usage reads one route per period: `days` is the window, and the gateway
+    // clamps it to 1-365. Each is its own page so switching the window does not
+    // re-run the other queries.
+    {"usage7d", "analytics", "/api/analytics/usage?days=7", true, 120000},
+    {"usage30d", "analytics", "/api/analytics/usage?days=30", true, 120000},
+    {"usage90d", "analytics", "/api/analytics/usage?days=90", true, 120000},
     {"cron", "jobs", "/api/cron/jobs"},
     {"cron", "delivery", "/api/cron/delivery-targets"},
     {"cron", "blueprints", "/api/cron/blueprints"},
@@ -2342,6 +2350,23 @@ void ProfileWorker::FetchPage(const QString& page) {
   }
   if (page == QStringLiteral("artifacts")) {
     FetchArtifacts();
+    return;
+  }
+  // The inbox is gateway RPC (`inbox.list`), not a REST page route: there is no
+  // path for kPageSources to hold.
+  if (page == QStringLiteral("inbox")) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      PageState& state = state_.pages[page];
+      state.loading = true;
+      state.error.clear();
+      state.notice.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      PublishLocked();
+    }
+    FetchInbox();
     return;
   }
   int fetch_serial = 0;
@@ -2376,19 +2401,18 @@ void ProfileWorker::FetchPage(const QString& page) {
       }
       http_->GetJsonAsync(
           source_path, this,
-          [this, page, fetch_serial, data, error](
-              const GatewayHttp::Reply& reply) {
+          [this, page, fetch_serial, data,
+           error](const GatewayHttp::Reply& reply) {
             if (shutting_down_) {
               return;
             }
             QJsonObject merged = data;
             QString merged_error = error;
             if (reply.ok) {
-              merged.insert(
-                  QStringLiteral("config"),
-                  reply.document.isObject()
-                      ? QJsonValue(reply.document.object())
-                      : QJsonValue(QJsonObject()));
+              merged.insert(QStringLiteral("config"),
+                            reply.document.isObject()
+                                ? QJsonValue(reply.document.object())
+                                : QJsonValue(QJsonObject()));
             } else {
               merged_error = reply.error;
             }
@@ -2422,9 +2446,15 @@ void ProfileWorker::FetchPage(const QString& page) {
     if ((source.profile_scoped || page == QLatin1String("webhooks") ||
          page == QLatin1String("starmap")) &&
         !name_.isEmpty()) {
+      // A route that already carries a query (`/api/analytics/usage?days=7`)
+      // takes the profile as a second parameter, not a second `?`.
+      const QLatin1Char join = source_path.contains(QLatin1Char('?'))
+                                   ? QLatin1Char('&')
+                                   : QLatin1Char('?');
       source_path +=
-          QStringLiteral("?profile=%1")
-              .arg(QString::fromLatin1(QUrl::toPercentEncoding(name_)));
+          QStringLiteral("%1profile=%2")
+              .arg(QLatin1Char(join),
+                   QString::fromLatin1(QUrl::toPercentEncoding(name_)));
     }
     paths.append(source_path);
     keys.append(QLatin1String(source.key));
@@ -2455,15 +2485,14 @@ void ProfileWorker::FetchPage(const QString& page) {
         const QJsonDocument& document = reply.document;
         const QString& source_error = reply.error;
         if (ok) {
-          data->insert(keys.at(index),
-                       document.isObject() ? QJsonValue(document.object())
+          data->insert(keys.at(index), document.isObject()
+                                           ? QJsonValue(document.object())
                                            : QJsonValue(document.array()));
         } else {
           const QString labelled =
               QStringLiteral("%1: %2").arg(keys.at(index), source_error);
-          *error = error->isEmpty()
-                       ? labelled
-                       : *error + QStringLiteral("\n") + labelled;
+          *error = error->isEmpty() ? labelled
+                                    : *error + QStringLiteral("\n") + labelled;
         }
         if (--*remaining > 0) {
           // Paint what answered so far; the slowest source fills in later.
@@ -2495,8 +2524,7 @@ void ProfileWorker::FetchCronRuns(const QString& page, int fetch_serial,
   // (bounded, so a long job list cannot turn one page load into hundreds).
   QStringList paths;
   QStringList ids;
-  for (const QJsonValue& value :
-       base.value(QStringLiteral("jobs")).toArray()) {
+  for (const QJsonValue& value : base.value(QStringLiteral("jobs")).toArray()) {
     if (ids.size() >= 10) {
       break;
     }
@@ -2506,8 +2534,7 @@ void ProfileWorker::FetchCronRuns(const QString& page, int fetch_serial,
       continue;
     }
     ids.append(job_id);
-    paths.append(
-        QStringLiteral("/api/cron/jobs/%1/runs?limit=5").arg(job_id));
+    paths.append(QStringLiteral("/api/cron/jobs/%1/runs?limit=5").arg(job_id));
   }
   if (paths.isEmpty()) {
     CommitPageFetch(page, fetch_serial, base, QString(), true);
@@ -2983,8 +3010,8 @@ void ProfileWorker::ExecuteSlash(const QString& command) {
     PublishError(QStringLiteral("gateway is not connected"));
     return;
   }
-  pending_commands_[id] = PendingSlashRequest{trimmed, name, arg, session_id,
-                                              0, false, false};
+  pending_commands_[id] =
+      PendingSlashRequest{trimmed, name, arg, session_id, 0, false, false};
   qInfo("slash profile=%s command=%s", qUtf8Printable(name_),
         qUtf8Printable(trimmed));
 }
@@ -3011,8 +3038,8 @@ void ProfileWorker::ExecuteSlashDispatch(const QString& command,
     PublishError(QStringLiteral("gateway is not connected"));
     return;
   }
-  pending_commands_[id] = PendingSlashRequest{command, name, arg, session_id,
-                                              alias_depth, true, false};
+  pending_commands_[id] = PendingSlashRequest{
+      command, name, arg, session_id, alias_depth, true, false};
 }
 
 void ProfileWorker::DisplaySlashOutput(const QString& output,
@@ -3022,8 +3049,7 @@ void ProfileWorker::DisplaySlashOutput(const QString& output,
     body = QStringLiteral("(no output)");
   }
   if (!warning.trimmed().isEmpty()) {
-    body = QStringLiteral("warning: %1\n%2")
-               .arg(warning.trimmed(), body);
+    body = QStringLiteral("warning: %1\n%2").arg(warning.trimmed(), body);
   }
   Note(body);
 }
@@ -3087,8 +3113,7 @@ bool ProfileWorker::HandleSlashResponse(int id, const QJsonObject& result,
         error.contains(QStringLiteral("unsupported_command"))
             ? QStringLiteral("%1 is not available for this session")
                   .arg(request.name)
-            : QStringLiteral("%1 failed: %2")
-                  .arg(request.name, error);
+            : QStringLiteral("%1 failed: %2").arg(request.name, error);
     Note(friendly);
     PublishError(friendly);
     return true;
@@ -3101,8 +3126,8 @@ bool ProfileWorker::HandleSlashResponse(int id, const QJsonObject& result,
 
 void ProfileWorker::ReissueSlash(const PendingSlashRequest& request) {
   if (socket_ == nullptr || !socket_->IsConnected()) {
-    PublishError(QStringLiteral("%1: the gateway is not connected")
-                     .arg(request.name));
+    PublishError(
+        QStringLiteral("%1: the gateway is not connected").arg(request.name));
     return;
   }
   PendingSlashRequest pending = request;
@@ -3138,8 +3163,7 @@ void ProfileWorker::ReissueSlash(const PendingSlashRequest& request) {
 
 void ProfileWorker::ApplySlashResult(const QString& command,
                                      const QString& name, const QString& arg,
-                                     const QString& session_id,
-                                     int alias_depth,
+                                     const QString& session_id, int alias_depth,
                                      const QJsonObject& result) {
   // A result that arrives after the user switched chats belongs to the old
   // transcript. Sending it now would put another chat's prompt/question in
@@ -3207,11 +3231,10 @@ void ProfileWorker::ApplySlashResult(const QString& command,
                                 : QStringLiteral("send")));
         return;
       }
-      SendPromptInternal(dispatch.message, 0, {}, false, {},
-                         false, false, dispatch.display);
+      SendPromptInternal(dispatch.message, 0, {}, false, {}, false, false,
+                         dispatch.display);
       // /retry and /undo mutate durable history before returning their send.
-      if (name == QStringLiteral("/retry") ||
-          name == QStringLiteral("/undo")) {
+      if (name == QStringLiteral("/retry") || name == QStringLiteral("/undo")) {
         RefreshHistoryAfterRewind(session_id);
       }
       return;
@@ -3285,8 +3308,8 @@ void ProfileWorker::NoteTurnStartedLocked(const QString& session_id,
   turn_started_by_session_[key] = QDateTime::currentMSecsSinceEpoch();
 }
 
-void ProfileWorker::NoteBackgroundTurnCompleteLocked(
-    const QString& session_id, const QString& failure) {
+void ProfileWorker::NoteBackgroundTurnCompleteLocked(const QString& session_id,
+                                                     const QString& failure) {
   if (session_id.isEmpty()) {
     return;
   }
@@ -3335,13 +3358,12 @@ void ProfileWorker::NoteBackgroundTurnCompleteLocked(
     PublishLocked();
     qInfo("background turn complete session=%.12s chars=%lld notify=%d",
           qUtf8Printable(session_id),
-          static_cast<long long>(completion.prompt.size()),
+          static_cast<qint64>(completion.prompt.size()),
           completion.notify ? 1 : 0);
   });
 }
 
-QString ProfileWorker::StoredSessionKeyLocked(
-    const QString& session_id) const {
+QString ProfileWorker::StoredSessionKeyLocked(const QString& session_id) const {
   if (session_id.isEmpty()) {
     return state_.selected_session_id;
   }
@@ -3430,13 +3452,11 @@ void ProfileWorker::SteerWithCallback(const QString& text, SteerCallback done) {
     Note(
         QStringLiteral("/steer: no turn is running, so the text was sent as "
                        "a new prompt"));
-    SendPromptInternal(text, 0, {}, false,
-                       [finish](bool ok, const QString& message) {
-                         finish(ok, message.isEmpty()
-                                        ? QStringLiteral(
-                                              "sent as a new prompt")
-                                        : message);
-                       });
+    SendPromptInternal(
+        text, 0, {}, false, [finish](bool ok, const QString& message) {
+          finish(ok, message.isEmpty() ? QStringLiteral("sent as a new prompt")
+                                       : message);
+        });
     return;
   }
 
@@ -3651,7 +3671,7 @@ void ProfileWorker::BranchSession(quint64 token, const QString& session_id,
     return;
   }
   qInfo("branch profile=%s row=%lld revision=%d generation=%d",
-        qUtf8Printable(name_), static_cast<long long>(through_message_id),
+        qUtf8Printable(name_), static_cast<qint64>(through_message_id),
         revision, generation);
   pending_rpc_[id] = token;
 }
@@ -3720,6 +3740,155 @@ void ProfileWorker::TranscribeAudio(quint64 token, const QString& path) {
     return;
   }
   emit TranscriptionFinished(token, document.object(), QString());
+}
+
+void ProfileWorker::FetchInbox() {
+  if (shutting_down_ || socket_ == nullptr || !socket_->IsConnected() ||
+      inbox_unsupported_) {
+    return;
+  }
+  if (pending_inbox_id_ >= 0) {
+    return;  // one read in flight at a time
+  }
+  QJsonObject params{{QStringLiteral("limit"), 200}};
+  if (!name_.isEmpty()) {
+    params.insert(QStringLiteral("profile"), name_);
+  }
+  const int id = socket_->RequestRpc(QStringLiteral("inbox.list"), params);
+  if (id >= 0) {
+    pending_inbox_id_ = id;
+  }
+}
+
+void ProfileWorker::OnInboxStatus(const QJsonObject& result,
+                                  const QString& error) {
+  if (!error.isEmpty()) {
+    // An older gateway has no inbox RPC; keep the page honest instead of
+    // retrying a method that will never exist.
+    if (error.contains(QStringLiteral("unknown_method")) ||
+        error.contains(QStringLiteral("-32601"))) {
+      inbox_unsupported_ = true;
+    }
+    qInfo("inbox.list failed profile=%s: %s", qUtf8Printable(name_),
+          qUtf8Printable(error));
+    CommitPageFetch(QStringLiteral("inbox"),
+                    page_fetch_serials_.value(QStringLiteral("inbox")),
+                    QJsonObject(), error, true);
+    return;
+  }
+  const QJsonArray items = result.value(QStringLiteral("items")).toArray();
+  const int unread = result.value(QStringLiteral("unread_count")).toInt();
+  qInfo("inbox profile=%s items=%lld unread=%d", qUtf8Printable(name_),
+        static_cast<qint64>(items.size()), unread);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_.inbox_unread = unread;
+  }
+  QJsonObject data;
+  data.insert(QStringLiteral("items"), items);
+  data.insert(QStringLiteral("unread_count"), unread);
+  CommitPageFetch(QStringLiteral("inbox"),
+                  page_fetch_serials_.value(QStringLiteral("inbox")), data,
+                  QString(), true);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    PublishLocked();
+  }
+}
+
+void ProfileWorker::FetchProviderAuthStatus() {
+  if (shutting_down_ || socket_ == nullptr || !socket_->IsConnected()) {
+    return;
+  }
+  const int id = socket_->RequestRpc(
+      QStringLiteral("provider.auth.status"),
+      name_.isEmpty() ? QJsonObject()
+                      : QJsonObject{{QStringLiteral("profile"), name_}});
+  if (id < 0) {
+    return;
+  }
+  pending_provider_auth_id_ = id;
+}
+
+void ProfileWorker::OnProviderAuthStatus(const QJsonObject& result,
+                                         const QString& error) {
+  if (!error.isEmpty()) {
+    qInfo("provider.auth.status failed profile=%s: %s", qUtf8Printable(name_),
+          qUtf8Printable(error));
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<ProviderAuthHealth> next;
+  const QJsonArray providers =
+      result.value(QStringLiteral("providers")).toArray();
+  for (const QJsonValue& value : providers) {
+    const QJsonObject payload = value.toObject();
+    if (payload.value(QStringLiteral("status"))
+            .toString()
+            .trimmed()
+            .toLower() != QStringLiteral("stale")) {
+      continue;
+    }
+    ProviderAuthHealth entry;
+    entry.provider = payload.value(QStringLiteral("provider"))
+                         .toString()
+                         .trimmed()
+                         .toLower();
+    if (entry.provider.isEmpty()) {
+      continue;
+    }
+    entry.label =
+        payload.value(QStringLiteral("provider_label")).toString().trimmed();
+    if (entry.label.isEmpty()) {
+      entry.label = entry.provider;
+    }
+    entry.reason =
+        payload.value(QStringLiteral("reason")).toString().trimmed().toLower();
+    entry.detail = payload.value(QStringLiteral("detail")).toString().trimmed();
+    entry.cli_command =
+        payload.value(QStringLiteral("cli_command")).toString().trimmed();
+    entry.checked_at = payload.value(QStringLiteral("checked_at")).toDouble();
+    next.push_back(std::move(entry));
+  }
+  const auto same = [](const ProviderAuthHealth& a,
+                       const ProviderAuthHealth& b) {
+    return a.provider == b.provider && a.reason == b.reason &&
+           a.detail == b.detail && a.label == b.label;
+  };
+  if (next.size() == state_.provider_auth_health.size() &&
+      std::equal(next.begin(), next.end(), state_.provider_auth_health.begin(),
+                 same)) {
+    return;
+  }
+  state_.provider_auth_health = std::move(next);
+  ++state_.provider_auth_serial;
+  ++state_.gateway_notice_serial;
+  // Warnings are rebuilt from the list rather than patched one provider at a
+  // time: the answer is the whole truth, including providers that recovered.
+  state_.gateway_notices.erase(
+      std::remove_if(state_.gateway_notices.begin(),
+                     state_.gateway_notices.end(),
+                     [](const GatewayNotice& notice) {
+                       return notice.kind == QStringLiteral("provider_auth");
+                     }),
+      state_.gateway_notices.end());
+  for (const ProviderAuthHealth& entry : state_.provider_auth_health) {
+    UpsertGatewayNotice(
+        &state_.gateway_notices,
+        QJsonObject{{QStringLiteral("key"),
+                     QStringLiteral("provider.auth.%1").arg(entry.provider)},
+                    {QStringLiteral("level"), QStringLiteral("warning")},
+                    {QStringLiteral("kind"), QStringLiteral("provider_auth")},
+                    {QStringLiteral("text"),
+                     ProviderAuthNoticeLine(QJsonObject{
+                         {QStringLiteral("provider"), entry.provider},
+                         {QStringLiteral("provider_label"), entry.label},
+                         {QStringLiteral("reason"), entry.reason},
+                         {QStringLiteral("detail"), entry.detail},
+                         {QStringLiteral("cli_command"), entry.cli_command}})}},
+        state_.gateway_notice_serial);
+  }
+  PublishLocked();
 }
 
 void ProfileWorker::FetchSlashCatalog() {
@@ -4028,8 +4197,7 @@ void ProfileWorker::ApplyMessagePage(const QString& session_id,
     // instead of making another request (and another full page walk) just to
     // rediscover the same rows.
     for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-      if (it->role != MessageRole::kUser ||
-          it->raw_text.trimmed().isEmpty()) {
+      if (it->role != MessageRole::kUser || it->raw_text.trimmed().isEmpty()) {
         continue;
       }
       composer_history.append(it->raw_text);
@@ -4134,9 +4302,8 @@ void ProfileWorker::FetchComposerHistoryPage(
   }
   const int offset = walk->offset;
   http_->GetJsonAsync(
-      QStringLiteral(
-          "/api/sessions/%1/messages?limit=%2&offset=%3&order=latest"
-          "&include_compacted=true")
+      QStringLiteral("/api/sessions/%1/messages?limit=%2&offset=%3&order=latest"
+                     "&include_compacted=true")
           .arg(walk->session_id)
           .arg(kMessageFetchLimit)
           .arg(offset),
@@ -4235,6 +4402,10 @@ void ProfileWorker::OnSocketConnected(const QString& subprotocol) {
     return;
   }
   AttachIfForeground();
+  // The gateway owns OAuth sign-in health; ask on every connect so a provider
+  // that expired while this client was away still warns.
+  FetchProviderAuthStatus();
+  FetchInbox();
 }
 
 void ProfileWorker::OnSocketDisconnected() {
@@ -4286,7 +4457,7 @@ void ProfileWorker::OnSocketDisconnected() {
   }
   for (auto& done : prompt_callbacks) {
     done(false, QStringLiteral(
-                   "Gateway disconnected before the prompt was acknowledged"));
+                    "Gateway disconnected before the prompt was acknowledged"));
   }
 }
 
@@ -4836,10 +5007,40 @@ void ProfileWorker::OnSocketEvent(const QString& type,
                        ? QStringLiteral("btw")
                        : QStringLiteral("background"));
     }
-    if (ApplyBackgroundPromptCompletion(
-            &state_.background_prompts, event,
-            QDateTime::currentMSecsSinceEpoch()) != nullptr) {
+    if (ApplyBackgroundPromptCompletion(&state_.background_prompts, event,
+                                        QDateTime::currentMSecsSinceEpoch()) !=
+        nullptr) {
       ++state_.background_prompt_serial;
+      PublishLocked();
+    }
+    return;
+  }
+
+  if (type == QStringLiteral("provider.auth.changed")) {
+    // Account-wide sign-in health: an expired OAuth grant must raise a warning
+    // the user can act on, and a recovered one must clear it. The Providers
+    // page reads the stale list off the snapshot.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ApplyProviderAuthHealth(&state_.provider_auth_health, payload)) {
+      ++state_.provider_auth_serial;
+      ++state_.gateway_notice_serial;
+      const QString key = ProviderAuthNoticeKey(payload);
+      const QString status = payload.value(QStringLiteral("status"))
+                                 .toString()
+                                 .trimmed()
+                                 .toLower();
+      if (status == QStringLiteral("stale")) {
+        UpsertGatewayNotice(
+            &state_.gateway_notices,
+            QJsonObject{
+                {QStringLiteral("key"), key},
+                {QStringLiteral("level"), QStringLiteral("warning")},
+                {QStringLiteral("kind"), QStringLiteral("provider_auth")},
+                {QStringLiteral("text"), ProviderAuthNoticeLine(payload)}},
+            state_.gateway_notice_serial);
+      } else {
+        ClearGatewayNotice(&state_.gateway_notices, key);
+      }
       PublishLocked();
     }
     return;
@@ -4883,21 +5084,20 @@ void ProfileWorker::OnSocketEvent(const QString& type,
     }
     stored_session = StoredSessionKeyLocked(session_id);
   }
-  const bool background_session =
-      !session_id.isEmpty() && !selected.isEmpty() &&
-      stored_session != selected;
+  const bool background_session = !session_id.isEmpty() &&
+                                  !selected.isEmpty() &&
+                                  stored_session != selected;
   if (background_session) {
     // A turn can finish while the user is reading another chat. Keep its
     // transcript out of the visible page, but only close its running claim and
     // queue a completion notice once no followup activity arrives. A bare
     // `message.complete` can be a between-phase boundary.
-    const bool live_activity =
-        type == QStringLiteral("message.start") ||
-        type == QStringLiteral("message.delta") ||
-        type == QStringLiteral("message.interim") ||
-        type == QStringLiteral("reasoning.delta") ||
-        type == QStringLiteral("reasoning.available") ||
-        type.startsWith(QStringLiteral("tool."));
+    const bool live_activity = type == QStringLiteral("message.start") ||
+                               type == QStringLiteral("message.delta") ||
+                               type == QStringLiteral("message.interim") ||
+                               type == QStringLiteral("reasoning.delta") ||
+                               type == QStringLiteral("reasoning.available") ||
+                               type.startsWith(QStringLiteral("tool."));
     if (live_activity) {
       std::lock_guard<std::mutex> lock(mutex_);
       background_running_by_session_[stored_session] = true;
@@ -4915,17 +5115,17 @@ void ProfileWorker::OnSocketEvent(const QString& type,
       const bool failed = payload.value(QStringLiteral("status")).toString() ==
                           QStringLiteral("error");
       const QString failure =
-          failed
-              ? (error.isEmpty() ? QStringLiteral("The turn failed") : error)
-              : QString();
+          failed ? (error.isEmpty() ? QStringLiteral("The turn failed") : error)
+                 : QString();
       {
         std::lock_guard<std::mutex> lock(mutex_);
         NoteBackgroundTurnCompleteLocked(stored_session, failure);
       }
-      qInfo("background turn completion deferred session=%.12s "
-            "stored=%.12s chars=%lld error=%d",
-            qUtf8Printable(session_id), qUtf8Printable(stored_session),
-            static_cast<qint64>(text.size()), failed ? 1 : 0);
+      qInfo(
+          "background turn completion deferred session=%.12s "
+          "stored=%.12s chars=%lld error=%d",
+          qUtf8Printable(session_id), qUtf8Printable(stored_session),
+          static_cast<qint64>(text.size()), failed ? 1 : 0);
       // The visible transcript is another chat, but the sidebar still wants
       // the finished session's unread/running row refreshed.
       QTimer::singleShot(800, this, [this]() { FetchSessions(); });
@@ -4943,8 +5143,7 @@ void ProfileWorker::OnSocketEvent(const QString& type,
       std::lock_guard<std::mutex> lock(mutex_);
       if (stop_settled_ && IsLiveTurnEvent(type)) {
         if (DropCancelledTurnFrame(true, stop_generation_,
-                                   generation.isDouble(),
-                                   generation.toInt())) {
+                                   generation.isDouble(), generation.toInt())) {
           drop_cancelled = true;
         } else {
           stop_settled_ = false;
@@ -5092,9 +5291,9 @@ void ProfileWorker::OnSocketEvent(const QString& type,
                 QDateTime::currentMSecsSinceEpoch())) {
       AppendUserPromptLocked(processed->text);
     }
-    // A followup phase starts after a between-turn `session.info running:false`.
-    // Restore the live claim here so the status pill cannot stay "ready" while
-    // the new phase is visibly streaming.
+    // A followup phase starts after a between-turn `session.info
+    // running:false`. Restore the live claim here so the status pill cannot
+    // stay "ready" while the new phase is visibly streaming.
     state_.running = true;
     state_.running_session_id = state_.selected_session_id;
     if (state_.status_text != QStringLiteral("stopping")) {
@@ -5170,9 +5369,8 @@ void ProfileWorker::OnSocketEvent(const QString& type,
     const bool failed = payload.value(QStringLiteral("status")).toString() ==
                         QStringLiteral("error");
     const QString failure =
-        failed
-            ? (error.isEmpty() ? QStringLiteral("The turn failed") : error)
-            : QString();
+        failed ? (error.isEmpty() ? QStringLiteral("The turn failed") : error)
+               : QString();
     const QString body = failed && text.trimmed().isEmpty() ? failure : text;
     CompleteAssistant(
         body, failure, payload.value(QStringLiteral("admission_id")).toString(),
@@ -5353,6 +5551,16 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     pending_resume_id_ = -1;
     resume_requested = std::exchange(pending_resume_session_, QString());
   }
+  if (id == pending_provider_auth_id_) {
+    pending_provider_auth_id_ = -1;
+    OnProviderAuthStatus(result, error);
+    return;
+  }
+  if (id == pending_inbox_id_) {
+    pending_inbox_id_ = -1;
+    OnInboxStatus(result, error);
+    return;
+  }
   if (HandleActivePromptResponse(id, result, error)) {
     return;
   }
@@ -5379,8 +5587,7 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
     if (!error.isEmpty()) {
       // A lost race names the counters that won. Re-send once against them
       // instead of leaving the composer on a model the session never took.
-      const QJsonObject data =
-          result.value(QStringLiteral("data")).toObject();
+      const QJsonObject data = result.value(QStringLiteral("data")).toObject();
       if (error.contains(QStringLiteral("revision_conflict")) &&
           !pending.retried && pending.operation == QStringLiteral("model") &&
           data.contains(QStringLiteral("revision"))) {
@@ -5475,8 +5682,8 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
   if (id == pending_catalog_id_) {
     pending_catalog_id_ = -1;
     if (!error.isEmpty()) {
-      const QString sent_session = std::exchange(pending_catalog_session_,
-                                                 QString());
+      const QString sent_session =
+          std::exchange(pending_catalog_session_, QString());
       if (!catalog_profile_rejected_ &&
           error.contains(QStringLiteral("profile_mismatch"))) {
         // The gateway binds a catalog to the ticket's home and wants the bare
@@ -5632,8 +5839,7 @@ void ProfileWorker::OnSocketResponse(int id, const QJsonObject& result,
       if (!create_model.model.isEmpty() &&
           (!pinned_model_.isEmpty() &&
            (create_model.model != pinned_model_ ||
-            (!create_model.provider.isEmpty() &&
-             !pinned_provider_.isEmpty() &&
+            (!create_model.provider.isEmpty() && !pinned_provider_.isEmpty() &&
              create_model.provider != pinned_provider_)))) {
         // The backend did not echo the local pick; its answer is authoritative.
         pinned_session_id_.clear();
@@ -5896,13 +6102,12 @@ void ProfileWorker::ApplyPendingSnapshotLocked(const QJsonObject& source) {
   }
   std::vector<PendingAdmission> pending =
       ParsePendingAdmissions(source.value(QStringLiteral("pending")).toArray());
-  pending.erase(
-      std::remove_if(pending.begin(), pending.end(),
-                     [this](const PendingAdmission& admission) {
-                       return pending_prompts_.IsForgotten(
-                           admission.admission_id);
-                     }),
-      pending.end());
+  pending.erase(std::remove_if(pending.begin(), pending.end(),
+                               [this](const PendingAdmission& admission) {
+                                 return pending_prompts_.IsForgotten(
+                                     admission.admission_id);
+                               }),
+                pending.end());
   if (!pending_prompts_baseline_ready_) {
     // Reconnect/resume snapshots describe history the UI already has. Seed the
     // baseline without emitting any user rows for admissions already started.
@@ -6043,8 +6248,7 @@ void ProfileWorker::CompleteAssistant(const QString& text,
     const auto prune_pending = [&](bool clear_steering) {
       for (const PendingAdmission& admission : state_.pending_admissions) {
         const bool completed =
-            !admission_id.isEmpty() &&
-            admission.admission_id == admission_id;
+            !admission_id.isEmpty() && admission.admission_id == admission_id;
         const bool terminal = admission.status == QStringLiteral("terminal");
         if (completed || terminal || (clear_steering && admission.steering)) {
           pending_prompts_.Forget(admission.admission_id);
@@ -6097,8 +6301,7 @@ void ProfileWorker::CompleteAssistant(const QString& text,
             qUtf8Printable(state_.selected_session_id));
       return;
     }
-    if (target == nullptr && text.trimmed().isEmpty() &&
-        failure.isEmpty()) {
+    if (target == nullptr && text.trimmed().isEmpty() && failure.isEmpty()) {
       // No streaming answer exists and the frame carries neither text nor an
       // error. This is a replayed or relayed close frame, not a turn this UI
       // watched produce anything. Ignore it: painting a blank answer here also
@@ -6144,10 +6347,11 @@ void ProfileWorker::CompleteAssistant(const QString& text,
     if (live_admission) {
       NoteActivityLocked();
       PublishLocked();
-      qInfo("turn phase complete with live admission session=%.12s "
-            "chars=%lld error=%d",
-            qUtf8Printable(state_.selected_session_id),
-            static_cast<qint64>(text.size()), error ? 1 : 0);
+      qInfo(
+          "turn phase complete with live admission session=%.12s "
+          "chars=%lld error=%d",
+          qUtf8Printable(state_.selected_session_id),
+          static_cast<qint64>(text.size()), error ? 1 : 0);
     } else {
       const QString completed_session = state_.selected_session_id;
       const qint64 started = turn_started_by_session_.take(completed_session);

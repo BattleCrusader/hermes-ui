@@ -90,6 +90,7 @@ Sidebar::Sidebar(const Theme& theme, QWidget* parent)
   // Top nav, mirroring the desktop's SIDEBAR_NAV rows (icon + name): the
   // workspace pages are entry points, not settings subpages.
   nav_ = {
+      {QStringLiteral("inbox"), QStringLiteral("Inbox"), 0xEB09},
       {QStringLiteral("capabilities"), QStringLiteral("Capabilities"), 0xEB63},
       {QStringLiteral("messaging"), QStringLiteral("Messaging"), 0xEA6B},
       {QStringLiteral("artifacts"), QStringLiteral("Artifacts"), 0xEAF0},
@@ -237,6 +238,7 @@ void Sidebar::SetSnapshot(const ProfileSnapshot& snapshot) {
   if (snapshot.name == snapshot_.name &&
       snapshot.selected_session_id == snapshot_.selected_session_id &&
       snapshot.today_count == snapshot_.today_count &&
+      snapshot.inbox_unread == snapshot_.inbox_unread &&
       SessionsEquivalent(snapshot.sessions, snapshot_.sessions)) {
     return;
   }
@@ -248,11 +250,14 @@ void Sidebar::SetSnapshot(const ProfileSnapshot& snapshot) {
   }
   // The sidebar never reads transcript, artifacts, attachments, or model
   // catalog state. Keeping a stripped snapshot avoids a deep copy of every
-  // message on each streaming publish.
+  // message on each streaming publish. Every field the paint path reads must be
+  // copied here, and every one of them must be in the equivalence check above:
+  // a field left out of either place silently stops updating.
   ProfileSnapshot stripped;
   stripped.name = snapshot.name;
   stripped.selected_session_id = snapshot.selected_session_id;
   stripped.today_count = snapshot.today_count;
+  stripped.inbox_unread = snapshot.inbox_unread;
   stripped.sessions = snapshot.sessions;
   snapshot_ = std::move(stripped);
   if (!snapshot.selected_session_id.isEmpty()) {
@@ -436,9 +441,8 @@ std::vector<ClickTarget> Sidebar::ClickTargets() {
 }
 
 void Sidebar::SetRunning(bool running, const QString& session_id) {
-  const QString next_id = session_id.isEmpty() && running
-                              ? selected_session_id_
-                              : session_id;
+  const QString next_id =
+      session_id.isEmpty() && running ? selected_session_id_ : session_id;
   if (running_ == running && running_session_id_ == next_id) {
     return;
   }
@@ -1036,13 +1040,40 @@ void Sidebar::paintEvent(QPaintEvent* event) {
     DrawCodicon(painter, QRectF(rect.left() + 7, rect.top(), 16, rect.height()),
                 nav_[static_cast<std::size_t>(i)].icon,
                 active ? theme_.foreground : theme_.text_secondary, 13);
-    DrawElidedText(
-        painter,
-        QRectF(rect.left() + 29, rect.top(), rect.width() - 34, rect.height()),
-        Qt::AlignVCenter | Qt::AlignLeft,
-        nav_[static_cast<std::size_t>(i)].label,
-        active ? theme_.foreground : theme_.text_secondary,
-        theme_.UiFont(12, active ? QFont::DemiBold : QFont::Normal));
+    // The Inbox carries an unread count, the way the desktop badges its nav
+    // row: the number is what makes a finished scheduled run discoverable, and
+    // the label gives up the room for it.
+    const int badge =
+        nav_[static_cast<std::size_t>(i)].id == QStringLiteral("inbox")
+            ? snapshot_.inbox_unread
+            : 0;
+    const qreal badge_width = badge > 0 ? 26 : 0;
+    DrawElidedText(painter,
+                   QRectF(rect.left() + 29, rect.top(),
+                          rect.width() - 34 - badge_width, rect.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft,
+                   nav_[static_cast<std::size_t>(i)].label,
+                   active ? theme_.foreground : theme_.text_secondary,
+                   theme_.UiFont(12, active ? QFont::DemiBold : QFont::Normal));
+    if (badge > 0) {
+      const QRectF pill(rect.right() - 10 - badge_width, rect.center().y() - 8,
+                        badge_width, 16);
+      FillRounded(painter, pill, 8, theme_.accent);
+      // The count sits ON the accent fill, so its ink is whichever of white and
+      // the window background actually reads against that accent: the light
+      // accent is dark (white wins) and the dark theme's is light (the
+      // background wins). `accent_text` is a text-on-page colour here and would
+      // vanish on the pill in the light theme.
+      const QColor ink = ContrastRatio(QColor(Qt::white), theme_.accent) >=
+                                 ContrastRatio(theme_.background, theme_.accent)
+                             ? QColor(Qt::white)
+                             : theme_.background;
+      painter.setFont(theme_.UiFont(9, QFont::DemiBold));
+      painter.setPen(ink);
+      painter.drawText(
+          pill, Qt::AlignCenter,
+          badge > 99 ? QStringLiteral("99+") : QString::number(badge));
+    }
   }
 
   const qreal search_top = SearchTop();

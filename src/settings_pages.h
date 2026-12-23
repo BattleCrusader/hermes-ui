@@ -101,6 +101,23 @@ struct PageContext {
       connector_rpc;
   std::function<void(const QString& backend, PageJsonCallback done)>
       select_terminal_backend;
+  // OAuth sign-in health is gateway RPC: `provider.auth.refresh` re-checks one
+  // provider against its provider (and hot-swaps live sessions), and the answer
+  // plus the broadcast event feed the Providers page's stale list.
+  std::function<void(const QString& provider, PageJsonCallback done)>
+      refresh_provider_auth;
+  // Sections whose data comes from several routes (Usage's 7/30/90-day
+  // window) name their choice as a subpage; the shell owns the selection so a
+  // rebuild lands on the same window.
+  QString active_subpage;
+  std::function<void(const QString& section, const QString& subpage)>
+      select_subpage;
+  // Inbox read state is a gateway RPC (`inbox.read`), keyed on the run's
+  // session row, so the write lands in the same watermark every other client
+  // reads.
+  std::function<void(const QString& session_id, bool read,
+                     PageJsonCallback done)>
+      mark_inbox_read;
   // Per-toolset configuration matrix: providers, readiness and env keys.
   std::function<void(const QString& name, PageJsonCallback done)>
       get_toolset_config;

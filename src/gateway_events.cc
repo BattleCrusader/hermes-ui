@@ -118,6 +118,98 @@ bool ClearGatewayNotice(std::vector<GatewayNotice>* notices,
   return notices->size() != before;
 }
 
+QString ProviderAuthNoticeKey(const QJsonObject& payload) {
+  const QString provider =
+      payload.value(QStringLiteral("provider")).toString().trimmed().toLower();
+  if (provider.isEmpty()) {
+    return QString();
+  }
+  // No profile in the key: a ProfileWorker is profile-scoped and holds its own
+  // notice list, so the same provider in two profiles cannot collide. Naming
+  // the profile here would only make the hydration path's key differ from the
+  // event path's when the gateway omits `profile` from a scoped answer.
+  return QStringLiteral("provider.auth.%1").arg(provider);
+}
+
+QString ProviderAuthNoticeLine(const QJsonObject& payload) {
+  QString label =
+      payload.value(QStringLiteral("provider_label")).toString().trimmed();
+  if (label.isEmpty()) {
+    label = payload.value(QStringLiteral("provider")).toString().trimmed();
+  }
+  if (label.isEmpty()) {
+    label = QStringLiteral("Provider");
+  }
+  const QString detail =
+      payload.value(QStringLiteral("detail")).toString().trimmed();
+  const QString suffix =
+      detail.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(detail);
+  const QString reason =
+      payload.value(QStringLiteral("reason")).toString().trimmed().toLower();
+  if (reason == QStringLiteral("probe_unreachable")) {
+    return QStringLiteral(
+               "%1 verification unavailable%2. Retry Refresh when back "
+               "online.")
+        .arg(label, suffix);
+  }
+  const QString command =
+      payload.value(QStringLiteral("cli_command")).toString().trimmed();
+  const QString action =
+      command.isEmpty() ? QStringLiteral("Sign in again to reconnect.")
+                        : QStringLiteral("Run `%1` to reconnect.").arg(command);
+  return QStringLiteral("%1 sign-in expired%2. %3").arg(label, suffix, action);
+}
+
+bool ApplyProviderAuthHealth(std::vector<ProviderAuthHealth>* entries,
+                             const QJsonObject& payload) {
+  if (entries == nullptr) {
+    return false;
+  }
+  const QString provider =
+      payload.value(QStringLiteral("provider")).toString().trimmed().toLower();
+  const QString status =
+      payload.value(QStringLiteral("status")).toString().trimmed().toLower();
+  if (provider.isEmpty()) {
+    return false;
+  }
+  const auto position = std::find_if(entries->begin(), entries->end(),
+                                     [&provider](const ProviderAuthHealth& e) {
+                                       return e.provider == provider;
+                                     });
+  // `healthy` means the sign-in works and `absent` means this profile never had
+  // an OAuth grant; neither is a failure to show.
+  const bool stale = status == QStringLiteral("stale");
+  if (!stale) {
+    if (position == entries->end()) {
+      return false;
+    }
+    entries->erase(position);
+    return true;
+  }
+  ProviderAuthHealth entry;
+  entry.provider = provider;
+  entry.label =
+      payload.value(QStringLiteral("provider_label")).toString().trimmed();
+  if (entry.label.isEmpty()) {
+    entry.label = provider;
+  }
+  entry.reason =
+      payload.value(QStringLiteral("reason")).toString().trimmed().toLower();
+  entry.detail = payload.value(QStringLiteral("detail")).toString().trimmed();
+  entry.cli_command =
+      payload.value(QStringLiteral("cli_command")).toString().trimmed();
+  entry.checked_at = payload.value(QStringLiteral("checked_at")).toDouble();
+  if (position == entries->end()) {
+    entries->push_back(std::move(entry));
+    return true;
+  }
+  const bool changed = position->reason != entry.reason ||
+                       position->detail != entry.detail ||
+                       position->label != entry.label;
+  *position = std::move(entry);
+  return changed;
+}
+
 QString SessionControlSummary(const QJsonObject& control) {
   const QJsonObject snapshot =
       control.value(QStringLiteral("control")).toObject().isEmpty()
@@ -281,10 +373,12 @@ BackgroundPrompt* FindBackgroundPrompt(std::vector<BackgroundPrompt>* prompts,
   return nullptr;
 }
 
-BackgroundPrompt* UpsertBackgroundPrompt(
-    std::vector<BackgroundPrompt>* prompts, const QString& task_id,
-    const QString& session_id, const QString& verb, const QString& text,
-    qint64 now_ms, std::size_t limit) {
+BackgroundPrompt* UpsertBackgroundPrompt(std::vector<BackgroundPrompt>* prompts,
+                                         const QString& task_id,
+                                         const QString& session_id,
+                                         const QString& verb,
+                                         const QString& text, qint64 now_ms,
+                                         std::size_t limit) {
   if (prompts == nullptr || task_id.isEmpty()) {
     return nullptr;
   }
@@ -324,9 +418,8 @@ BackgroundPrompt* ApplyBackgroundPromptCompletion(
   const QString session_id =
       payload.value(QStringLiteral("session_id")).toString();
   const QString verb = payload.value(QStringLiteral("verb")).toString();
-  BackgroundPrompt* prompt =
-      UpsertBackgroundPrompt(prompts, task_id, session_id, verb, QString(),
-                             now_ms, limit);
+  BackgroundPrompt* prompt = UpsertBackgroundPrompt(
+      prompts, task_id, session_id, verb, QString(), now_ms, limit);
   if (prompt == nullptr) {
     return nullptr;
   }

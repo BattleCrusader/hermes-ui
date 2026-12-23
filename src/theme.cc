@@ -136,7 +136,10 @@ Theme Theme::Light() {
   theme.surface_raised = QColor("#FFFFFF");
   theme.foreground = QColor("#17171A");
   theme.text_secondary = QColor("#5B5B6B");
-  theme.text_tertiary = QColor("#8B8B9A");
+  // Tertiary carries real reading text (page subtitles, row descriptions), so
+  // it is held above WCAG AA (4.5:1) on every light surface — 4.6:1 on the
+  // sidebar, 4.9:1 on a surface — while staying visibly dimmer than secondary.
+  theme.text_tertiary = QColor("#6F6F7E");
   theme.stroke = WithAlpha(QColor("#17171A"), 26);
   theme.stroke_strong = WithAlpha(QColor("#17171A"), 41);
   theme.accent = QColor("#0053FD");
@@ -152,8 +155,10 @@ Theme Theme::Light() {
   theme.code_keyword = QColor("#CF222E");
   theme.code_string = QColor("#0A3069");
   theme.code_number = QColor("#0550AE");
-  theme.success = QColor("#1F8A65");
-  theme.warning = QColor("#C08532");
+  // Status colours are drawn as text too (row feedback, kanban labels), so the
+  // light pair is held above 5:1 against both the page and a surface.
+  theme.success = QColor("#1A7A58");
+  theme.warning = QColor("#96601A");
   theme.danger = QColor("#CF2D56");
   theme.ui_family =
       QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
@@ -171,7 +176,9 @@ Theme Theme::Dark() {
   theme.surface_raised = QColor("#1C1C1F");
   theme.foreground = QColor("#E6E6E8");
   theme.text_secondary = QColor("#A2A2AD");
-  theme.text_tertiary = QColor("#6E6E78");
+  // 5.1:1 on the raised surface, 4.9:1 on a plain one: dimmer than secondary,
+  // still above WCAG AA for the descriptive text it carries.
+  theme.text_tertiary = QColor("#888893");
   theme.stroke = WithAlpha(QColor("#FFFFFF"), 20);
   theme.stroke_strong = WithAlpha(QColor("#FFFFFF"), 36);
   theme.accent = QColor("#4C8DFF");

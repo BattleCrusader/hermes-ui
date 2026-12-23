@@ -60,6 +60,7 @@ class SidebarTest : public QObject {
   void sessionDensityChangesRowHeightAndContext();
   void collapsedSidebarKeepsNewChatAndNavigation();
   void projectOrderComposesWithHomeAndSessionDragMoves();
+  void inboxNavRowShowsUnreadBadge();
 };
 
 void SidebarTest::projectScrollSurvivesSnapshotsAndHomeLeads() {
@@ -257,13 +258,13 @@ void SidebarTest::navRowsRouteToWorkspacePages() {
   sidebar.on_nav = [&navigated](const QString& id) { navigated.append(id); };
 
   // Nav rows are 26px tall starting at y=46 in the order the desktop lists
-  // them: Capabilities, Messaging, Artifacts, Kanban, Webhooks, Scheduled
-  // tasks, Bots.
+  // them: Inbox, Capabilities, Messaging, Artifacts, Kanban, Webhooks,
+  // Scheduled tasks, Bots.
   const QStringList expected{
-      QStringLiteral("capabilities"), QStringLiteral("messaging"),
-      QStringLiteral("artifacts"),    QStringLiteral("kanban"),
-      QStringLiteral("webhooks"),     QStringLiteral("cron"),
-      QStringLiteral("profiles")};
+      QStringLiteral("inbox"),     QStringLiteral("capabilities"),
+      QStringLiteral("messaging"), QStringLiteral("artifacts"),
+      QStringLiteral("kanban"),    QStringLiteral("webhooks"),
+      QStringLiteral("cron"),      QStringLiteral("profiles")};
   for (int i = 0; i < expected.size(); ++i) {
     QTest::mouseClick(&sidebar, Qt::LeftButton, Qt::NoModifier,
                       QPoint(60, 46 + i * 28 + 13));
@@ -900,6 +901,53 @@ void SidebarTest::projectOrderComposesWithHomeAndSessionDragMoves() {
   QVERIFY(saw_target);
   QCOMPARE(moved_session, QStringLiteral("s0"));
   QCOMPARE(moved_action, QStringLiteral("move:p2"));
+}
+
+void SidebarTest::inboxNavRowShowsUnreadBadge() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::Sidebar sidebar(theme);
+  sidebar.resize(theme.sidebar_width, 620);
+  sidebar.show();
+  hermes::ui::ProfileSnapshot snapshot = SnapshotWithSessions();
+  snapshot.inbox_unread = 0;
+  sidebar.SetSnapshot(snapshot);
+  QCoreApplication::processEvents();
+
+  // The badge is the accent pill on the Inbox row; with nothing unread the row
+  // carries no accent pixels of its own, so counting them is a real check that
+  // the count is painted rather than merely stored.
+  const auto accent_pixels = [&theme](const QImage& image) {
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y) {
+      for (int x = 0; x < image.width(); ++x) {
+        const QColor pixel = image.pixelColor(x, y);
+        // Antialiasing blends the pill's edge, so compare with a small
+        // tolerance rather than for an exact fill colour.
+        if (std::abs(pixel.red() - theme.accent.red()) <= 6 &&
+            std::abs(pixel.green() - theme.accent.green()) <= 6 &&
+            std::abs(pixel.blue() - theme.accent.blue()) <= 6) {
+          ++count;
+        }
+      }
+    }
+    return count;
+  };
+  const int without = accent_pixels(sidebar.grab().toImage());
+
+  snapshot.inbox_unread = 3;
+  sidebar.SetSnapshot(snapshot);
+  QCoreApplication::processEvents();
+  const int with_three = accent_pixels(sidebar.grab().toImage());
+  QVERIFY(with_three > without);
+
+  // The Inbox row is still a live nav target with a badge on it.
+  bool inbox_target = false;
+  for (const hermes::ui::ClickTarget& target : sidebar.ClickTargets()) {
+    if (target.name == QStringLiteral("sidebar:nav:inbox")) {
+      inbox_target = true;
+    }
+  }
+  QVERIFY(inbox_target);
 }
 
 QTEST_MAIN(SidebarTest)

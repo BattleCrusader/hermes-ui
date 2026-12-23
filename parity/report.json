@@ -1,29 +1,29 @@
 {
-  "generated_at": "2026-11-12T03:45:18Z",
+  "generated_at": "2026-12-23T22:59:43Z",
   "desktop_tests": {
     "passed": true,
-    "tests": 54,
+    "tests": 83,
     "files": 3,
-    "summary": "   Duration  15.67s (transform 16.49s, setup 1.30s, import 26.36s, tests 5.90s, environment 3.61s)"
+    "summary": "   Duration  15.57s (transform 15.57s, setup 1.13s, import 26.52s, tests 5.43s, environment 2.26s)"
   },
-  "native_inventory": "159 named widgets",
+  "native_inventory": "271 named widgets",
   "desktop_e2e": "passed",
   "rest_routes": {
-    "backend_routes": 307,
-    "native_routes": 137,
-    "matched": 148,
-    "gaps": 159,
-    "native_only": 3,
-    "test_references": 13
+    "backend_routes": 365,
+    "native_routes": 145,
+    "matched": 153,
+    "gaps": 212,
+    "native_only": 4,
+    "test_references": 16
   },
   "features": [
     {
       "id": "preferences",
       "name": "Preferences / Settings",
       "critical": true,
-      "desktop": "test src/app/settings/model-settings.test.tsx",
+      "desktop": "source markers missing",
       "native": "inventory:settingsView",
-      "status": "parity",
+      "status": "desktop-contract-missing",
       "case": "Open Settings. Assert the nine config sections render with schema-driven fields and a form change writes a sparse PUT /api/config patch. Desktop also exposes provider/model/reasoning in its Model view; native exposes those in the composer pills."
     },
     {
@@ -127,9 +127,9 @@
     }
   ],
   "summary": {
-    "parity": 10,
+    "parity": 9,
     "partial": 2,
-    "gaps": 0,
+    "gaps": 1,
     "critical_gaps": []
   }
 }

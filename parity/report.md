@@ -5,24 +5,24 @@
 > LOC. This report covers only the rows below. See `TODO.md` for the
 > full parity queue.
 
-Generated: `2026-11-12T03:45:18Z`
+Generated: `2026-12-23T22:59:43Z`
 
-- Desktop tests: **54 passed / 3 files** (`PASS`)
+- Desktop tests: **83 passed / 3 files** (`PASS`)
 - Desktop e2e preferences journey: **passed**
-- Native inventory: 159 named widgets
+- Native inventory: 271 named widgets
 
 ## Gateway REST route audit (non-blocking)
 
-- Gateway routes: **307**
-- Seen in the native client: **148**
-- Not yet used: **159**
-- Native-only `/api` paths: **3**
+- Gateway routes: **365**
+- Seen in the native client: **153**
+- Not yet used: **212**
+- Native-only `/api` paths: **4**
 
 Path-level only (HTTP verbs are not inferred from C++ call sites). See `parity/rest_routes.md`.
 
 | Feature | Critical | Desktop | Native | Status |
 | --- | --- | --- | --- | --- |
-| Preferences / Settings | yes | test src/app/settings/model-settings.test.tsx | inventory:settingsView | **parity** |
+| Preferences / Settings | yes | source markers missing | inventory:settingsView | **desktop-contract-missing** |
 | Composer model picker | yes | test src/app/chat/composer/model-pill.test.tsx | inventory:modelPicker | **parity** |
 | Reasoning effort control | yes | test src/app/chat/composer/reasoning-pill.test.tsx | inventory:reasoningPill | **parity** |
 | Command palette |  | source markers | inventory:commandPalette | **parity** |
@@ -35,7 +35,7 @@ Path-level only (HTTP verbs are not inferred from C++ call sites). See `parity/r
 | Streaming reply |  | source markers | source markers | **parity** |
 | Tool call rows |  | source markers | source markers | **parity** |
 
-**Summary:** 10 parity, 2 partial, 0 gaps.
+**Summary:** 9 parity, 2 partial, 1 gaps.
 
 ## Test cases
 

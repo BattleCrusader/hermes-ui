@@ -66,6 +66,9 @@ class PagesView : public QWidget {
   std::function<void(const QString&, PageJsonCallback)> on_get_action_status;
   std::function<void(PageJsonCallback)> on_list_terminal_backends;
   std::function<void(PageJsonCallback)> on_list_connectors;
+  // Inbox: clearing an item writes the run's read watermark (`inbox.read`).
+  std::function<void(const QString& session_id, bool read, PageJsonCallback)>
+      on_mark_inbox_read;
   std::function<void(const QString&, bool, PageJsonCallback)>
       on_connect_connector;
   std::function<void(const QString&, PageJsonCallback)>

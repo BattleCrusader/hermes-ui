@@ -122,7 +122,7 @@ QStringList DecodeProjectOrderIds(const QString& encoded) {
 }
 
 QString DeferredCompletionKey(const QString& profile,
-                             const QString& session_id) {
+                              const QString& session_id) {
   return profile + QLatin1Char('\n') + session_id;
 }
 
@@ -331,8 +331,7 @@ MainWindow::MainWindow(ThemeMode mode, bool enable_streaming, QWidget* parent)
     sidebar_->SetSnapshot(*snapshot);
     sidebar_->SetActiveIndex(supervisor_.active_index());
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model,
-                               snapshot->model_catalog_serial,
+                               snapshot->model, snapshot->model_catalog_serial,
                                snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
@@ -422,7 +421,7 @@ void MainWindow::BuildUi() {
   chat_layout->setContentsMargins(0, 0, 0, 0);
   chat_layout->setSpacing(0);
 
-    session_search_ = new SessionSearchBar(theme_, chat_column);
+  session_search_ = new SessionSearchBar(theme_, chat_column);
   session_search_->on_session_open = [this](const QString& session_id) {
     supervisor_.SelectSession(supervisor_.active_index(), session_id);
     ClearPinnedContext();
@@ -451,7 +450,7 @@ void MainWindow::BuildUi() {
   });
   chat_layout->addWidget(session_search_);
 
-    chat_view_ = new ChatView(theme_, chat_column);
+  chat_view_ = new ChatView(theme_, chat_column);
   chat_view_->SetEditMessageHandler(
       [this](const ChatMessage& message, const QString& text) {
         EditMessage(message, text);
@@ -490,7 +489,7 @@ void MainWindow::BuildUi() {
 
   // Workspace pages share the chat column: the desktop mounts them inside the
   // workspace pane, so the sidebar and title bar stay put while one is open.
-    pages_view_ = new PagesView(theme_, chat_column);
+  pages_view_ = new PagesView(theme_, chat_column);
   pages_view_->hide();
   chat_layout->addWidget(pages_view_, 1);
 
@@ -542,7 +541,7 @@ void MainWindow::BuildUi() {
                    });
   chat_layout->addWidget(composer_host);
 
-    right_rail_ = new RightRail(theme_, body_splitter_);
+  right_rail_ = new RightRail(theme_, body_splitter_);
   right_rail_->SetCollapsed(right_rail_collapsed_);
   right_rail_->on_collapsed_changed = [this](bool collapsed) {
     right_rail_collapsed_ = collapsed;
@@ -584,9 +583,11 @@ void MainWindow::BuildUi() {
     if (node != project_state_.tree.end() && !node->label.isEmpty()) {
       project_label = node->label;
     } else {
-      const auto project = std::find_if(
-          project_state_.projects.begin(), project_state_.projects.end(),
-          [&project_id](const ProjectInfo& row) { return row.id == project_id; });
+      const auto project = std::find_if(project_state_.projects.begin(),
+                                        project_state_.projects.end(),
+                                        [&project_id](const ProjectInfo& row) {
+                                          return row.id == project_id;
+                                        });
       if (project != project_state_.projects.end()) {
         project_label = project->name;
       }
@@ -617,9 +618,9 @@ void MainWindow::BuildUi() {
     const QString directory = artifact.project_root.isEmpty()
                                   ? QDir::homePath()
                                   : artifact.project_root;
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Save artifact"),
-        QDir(directory).filePath(suggested_name));
+    const QString path =
+        QFileDialog::getSaveFileName(this, QStringLiteral("Save artifact"),
+                                     QDir(directory).filePath(suggested_name));
     if (path.isEmpty() || artifact.versions.empty()) {
       return;
     }
@@ -726,7 +727,7 @@ void MainWindow::BuildUi() {
                                            : message));
           });
 #endif
-    status_bar_ = new StatusBar(theme_, this);
+  status_bar_ = new StatusBar(theme_, this);
   connect(status_bar_, &StatusBar::QueuedReviewRequested, this,
           [this]() { ShowQueuedPromptsDialog(); });
   root->addWidget(status_bar_);
@@ -791,7 +792,7 @@ void MainWindow::BuildUi() {
                    QKeySequence(QStringLiteral("Ctrl+Shift+D")),
                    [this]() { ShowBrowserAutomation(); });
 
-    settings_view_ = new SettingsView(theme_, this);
+  settings_view_ = new SettingsView(theme_, this);
   settings_view_->hide();
   settings_view_->on_save = [this](const QJsonObject& patch) {
     supervisor_.SaveConfig(supervisor_.active_index(), patch);
@@ -801,6 +802,33 @@ void MainWindow::BuildUi() {
   };
   settings_view_->on_page_request = [this](const QString& page) {
     supervisor_.FetchPage(supervisor_.active_index(), page);
+    if (page == QStringLiteral("providers")) {
+      // Sign-in health is account state, not page data: re-read it whenever the
+      // Providers page opens so an expired grant cannot hide behind a stale
+      // snapshot.
+      supervisor_.FetchProviderAuthStatus(supervisor_.active_index());
+    }
+  };
+  settings_view_->on_refresh_provider_auth = [this](const QString& provider,
+                                                    PageJsonCallback done) {
+    QJsonObject params{{QStringLiteral("provider"), provider}};
+    const auto snapshot = supervisor_.ActiveSnapshot();
+    if (snapshot != nullptr && !snapshot->name.isEmpty()) {
+      params.insert(QStringLiteral("profile"), snapshot->name);
+    }
+    const int index = supervisor_.active_index();
+    supervisor_.RequestRpc(
+        index, QStringLiteral("provider.auth.refresh"), params,
+        [this, index, done](const QJsonObject& result, const QString& error) {
+          if (!error.isEmpty()) {
+            done(result, error);
+            return;
+          }
+          // The answer is one provider's health; re-read the whole catalog so
+          // the page and the notice list agree with the gateway.
+          supervisor_.FetchProviderAuthStatus(index);
+          done(result, QString());
+        });
   };
   settings_view_->on_page_action =
       [this](const QString& page, const QString& method, const QString& path,
@@ -881,66 +909,63 @@ void MainWindow::BuildUi() {
       status_bar_->ShowTransient(
           body.isEmpty() ? title : QStringLiteral("%1 — %2").arg(title, body));
     };
-    kanban->on_request =
-        [this](const QString& method, const QString& path,
-               const QJsonObject& body, KanbanView::JsonCallback done) {
-          const Supervisor::RequestScope scope =
-              supervisor_.CaptureRequestScope();
-          RunPageBackground(
-              [scope, method, path, body]() {
-                BackgroundResult result;
-                GatewayHttp http(scope.home, scope.profile, scope.endpoint);
-                QJsonDocument document;
-                const QString api_path =
-                    QStringLiteral("/api/plugins/kanban") + path;
-                if (!http.RequestJson(method, api_path, body, &document,
-                                      &result.error)) {
-                  return result;
-                }
-                if (document.isObject()) {
-                  result.data = document.object();
-                }
-                return result;
-              },
-              std::move(done));
-        };
-    kanban->on_upload_attachment =
-        [this](const QString& path, const QString& local_path,
-               KanbanView::JsonCallback done) {
-          const Supervisor::RequestScope scope =
-              supervisor_.CaptureRequestScope();
-          RunPageBackground(
-              [scope, path, local_path]() {
-                BackgroundResult result;
-                GatewayHttp http(scope.home, scope.profile, scope.endpoint);
-                QString uploaded;
-                const QString api_path =
-                    QStringLiteral("/api/plugins/kanban") + path;
-                if (!http.PostFile(api_path, local_path, &uploaded,
-                                   &result.error)) {
-                  return result;
-                }
-                result.data.insert(QStringLiteral("path"), uploaded);
-                return result;
-              },
-              std::move(done));
-        };
-    kanban->on_download_attachment =
-        [this](const QString& path, const QString& local_path,
-               KanbanView::JsonCallback done) {
-          const Supervisor::RequestScope scope =
-              supervisor_.CaptureRequestScope();
-          RunPageBackground(
-              [scope, path, local_path]() {
-                BackgroundResult result;
-                GatewayHttp http(scope.home, scope.profile, scope.endpoint);
-                const QString api_path =
-                    QStringLiteral("/api/plugins/kanban") + path;
-                http.DownloadFile(api_path, local_path, &result.error);
-                return result;
-              },
-              std::move(done));
-        };
+    kanban->on_request = [this](const QString& method, const QString& path,
+                                const QJsonObject& body,
+                                KanbanView::JsonCallback done) {
+      const Supervisor::RequestScope scope = supervisor_.CaptureRequestScope();
+      RunPageBackground(
+          [scope, method, path, body]() {
+            BackgroundResult result;
+            GatewayHttp http(scope.home, scope.profile, scope.endpoint);
+            QJsonDocument document;
+            const QString api_path =
+                QStringLiteral("/api/plugins/kanban") + path;
+            if (!http.RequestJson(method, api_path, body, &document,
+                                  &result.error)) {
+              return result;
+            }
+            if (document.isObject()) {
+              result.data = document.object();
+            }
+            return result;
+          },
+          std::move(done));
+    };
+    kanban->on_upload_attachment = [this](const QString& path,
+                                          const QString& local_path,
+                                          KanbanView::JsonCallback done) {
+      const Supervisor::RequestScope scope = supervisor_.CaptureRequestScope();
+      RunPageBackground(
+          [scope, path, local_path]() {
+            BackgroundResult result;
+            GatewayHttp http(scope.home, scope.profile, scope.endpoint);
+            QString uploaded;
+            const QString api_path =
+                QStringLiteral("/api/plugins/kanban") + path;
+            if (!http.PostFile(api_path, local_path, &uploaded,
+                               &result.error)) {
+              return result;
+            }
+            result.data.insert(QStringLiteral("path"), uploaded);
+            return result;
+          },
+          std::move(done));
+    };
+    kanban->on_download_attachment = [this](const QString& path,
+                                            const QString& local_path,
+                                            KanbanView::JsonCallback done) {
+      const Supervisor::RequestScope scope = supervisor_.CaptureRequestScope();
+      RunPageBackground(
+          [scope, path, local_path]() {
+            BackgroundResult result;
+            GatewayHttp http(scope.home, scope.profile, scope.endpoint);
+            const QString api_path =
+                QStringLiteral("/api/plugins/kanban") + path;
+            http.DownloadFile(api_path, local_path, &result.error);
+            return result;
+          },
+          std::move(done));
+    };
   }
   pages_view_->on_open_dir = [this](const QString& path) {
     supervisor_.OpenArtifactsDir(supervisor_.active_index(), path);
@@ -1056,6 +1081,26 @@ void MainWindow::BuildUi() {
                                                    PageJsonCallback done) {
     supervisor_.SelectTerminalBackend(supervisor_.active_index(), backend,
                                       std::move(done));
+  };
+  pages_view_->on_mark_inbox_read = [this](const QString& session_id, bool read,
+                                           PageJsonCallback done) {
+    QJsonObject params{{QStringLiteral("session_id"), session_id},
+                       {QStringLiteral("read"), read}};
+    const auto snapshot = supervisor_.ActiveSnapshot();
+    if (snapshot != nullptr && !snapshot->name.isEmpty()) {
+      params.insert(QStringLiteral("profile"), snapshot->name);
+    }
+    const int index = supervisor_.active_index();
+    supervisor_.RequestRpc(
+        index, QStringLiteral("inbox.read"), params,
+        [this, index, done](const QJsonObject& result, const QString& error) {
+          if (error.isEmpty()) {
+            // The watermark is the authority: re-read the list so the row's
+            // badge, the page count and the sidebar count all move together.
+            supervisor_.FetchPage(index, QStringLiteral("inbox"));
+          }
+          done(result, error);
+        });
   };
   pages_view_->on_list_connectors = [this](PageJsonCallback done) {
     QJsonObject params{
@@ -1912,8 +1957,8 @@ void MainWindow::BranchFromMessage(const ChatMessage& message) {
   auto finish = [this, active](const QJsonObject& result,
                                const QString& error) {
     if (!error.isEmpty()) {
-      status_bar_->ShowTransient(
-          QStringLiteral("Branch failed: %1").arg(error), 8000);
+      status_bar_->ShowTransient(QStringLiteral("Branch failed: %1").arg(error),
+                                 8000);
       return;
     }
     QString child =
@@ -1954,10 +1999,9 @@ void MainWindow::BranchFromMessage(const ChatMessage& message) {
         }
         // A gateway without the canonical branch mutation may still expose the
         // legacy visible-count branch, then the seeded-create fallback below.
-        const QJsonObject legacy{
-            {QStringLiteral("session_id"), session_id},
-            {QStringLiteral("count"), count},
-            {QStringLiteral("idempotency_key"), key}};
+        const QJsonObject legacy{{QStringLiteral("session_id"), session_id},
+                                 {QStringLiteral("count"), count},
+                                 {QStringLiteral("idempotency_key"), key}};
         supervisor_.RequestRpc(
             active, QStringLiteral("session.branch"), legacy,
             [this, active, session_id, cwd, profile, key, seed, finish](
@@ -2086,8 +2130,7 @@ void MainWindow::SendEditedPrompt(const QString& text, qint64 user_row_id) {
   // may still want are the two cases worth stopping for.
   const PromptTruncation truncation =
       ComputePromptTruncation(user_rows, user_row_id);
-  if (truncation.confirm_empty_truncate ||
-      truncation.confirm_deep_truncate) {
+  if (truncation.confirm_empty_truncate || truncation.confirm_deep_truncate) {
     const QString question =
         truncation.confirm_empty_truncate
             ? QStringLiteral(
@@ -2256,19 +2299,19 @@ bool MainWindow::RunSlashCommand(const QString& text) {
     // otherwise send the text as the next prompt. The snapshot's `running`
     // flag lags the gateway by design, so it must not gate this.
     status_bar_->ShowTransient(QStringLiteral("Steering…"));
-    supervisor_.Steer(
-        active, args, [this, args](bool ok, const QString& message) {
-          if (ok) {
-            RecordSteeredPrompt(args);
-            return;
-          }
-          if (composer_->Text().trimmed().isEmpty()) {
-            composer_->SetText(args);
-            composer_->FocusEditor();
-          }
-          status_bar_->ShowTransient(
-              QStringLiteral("Steer failed: %1").arg(message));
-        });
+    supervisor_.Steer(active, args,
+                      [this, args](bool ok, const QString& message) {
+                        if (ok) {
+                          RecordSteeredPrompt(args);
+                          return;
+                        }
+                        if (composer_->Text().trimmed().isEmpty()) {
+                          composer_->SetText(args);
+                          composer_->FocusEditor();
+                        }
+                        status_bar_->ShowTransient(
+                            QStringLiteral("Steer failed: %1").arg(message));
+                      });
     return true;
   }
   if (name == QStringLiteral("/queue") || name == QStringLiteral("/q")) {
@@ -2290,21 +2333,21 @@ bool MainWindow::RunSlashCommand(const QString& text) {
       ShowQueuedPromptsDialog();
       return true;
     }
-    StartBackgroundPrompt(
-        args,
-        name == QStringLiteral("/btw") ? QStringLiteral("btw")
-                                       : QStringLiteral("background"),
-        [this, args](bool ok, const QString&) {
-          if (ok) {
-            return;
-          }
-          // Submit() already cleared the draft; a failed side task must not
-          // silently take the prompt with it.
-          if (composer_->Text().trimmed().isEmpty()) {
-            composer_->SetText(args);
-            composer_->FocusEditor();
-          }
-        });
+    StartBackgroundPrompt(args,
+                          name == QStringLiteral("/btw")
+                              ? QStringLiteral("btw")
+                              : QStringLiteral("background"),
+                          [this, args](bool ok, const QString&) {
+                            if (ok) {
+                              return;
+                            }
+                            // Submit() already cleared the draft; a failed side
+                            // task must not silently take the prompt with it.
+                            if (composer_->Text().trimmed().isEmpty()) {
+                              composer_->SetText(args);
+                              composer_->FocusEditor();
+                            }
+                          });
     return true;
   }
   if (name == QStringLiteral("/retry")) {
@@ -2357,10 +2400,11 @@ bool MainWindow::RunSlashCommand(const QString& text) {
   } else if (canonical == QStringLiteral("/stop")) {
     StopActiveSession();
   } else if (canonical == QStringLiteral("/reasoning")) {
-    const QStringList levels = {QStringLiteral("none"),     QStringLiteral("minimal"),
-                                QStringLiteral("low"),      QStringLiteral("medium"),
-                                QStringLiteral("high"),     QStringLiteral("xhigh"),
-                                QStringLiteral("max"),      QStringLiteral("ultra")};
+    const QStringList levels = {
+        QStringLiteral("none"), QStringLiteral("minimal"),
+        QStringLiteral("low"),  QStringLiteral("medium"),
+        QStringLiteral("high"), QStringLiteral("xhigh"),
+        QStringLiteral("max"),  QStringLiteral("ultra")};
     if (args.isEmpty()) {
       const auto snapshot = supervisor_.ActiveSnapshot();
       QString current = snapshot ? snapshot->reasoning_effort : QString();
@@ -2371,14 +2415,14 @@ bool MainWindow::RunSlashCommand(const QString& text) {
       supervisor_.SetReasoning(index, levels.at((found + 1) % levels.size()));
     } else {
       QString effort = args.trimmed().toLower();
-      if (effort == QStringLiteral("off") || effort == QStringLiteral("false") ||
+      if (effort == QStringLiteral("off") ||
+          effort == QStringLiteral("false") ||
           effort == QStringLiteral("disabled")) {
         effort = QStringLiteral("none");
       }
       if (!levels.contains(effort)) {
-        supervisor_.Note(index,
-                         QStringLiteral("usage: /reasoning %1")
-                             .arg(levels.join(QLatin1Char('|'))));
+        supervisor_.Note(index, QStringLiteral("usage: /reasoning %1")
+                                    .arg(levels.join(QLatin1Char('|'))));
         status_bar_->ShowTransient(
             QStringLiteral("unknown reasoning level: %1").arg(args));
       } else {
@@ -2388,9 +2432,10 @@ bool MainWindow::RunSlashCommand(const QString& text) {
   } else if (canonical == QStringLiteral("/model")) {
     if (args.isEmpty()) {
       ShowSettingsPage(QStringLiteral("model"));
-    } else if (args.compare(QStringLiteral("reset"), Qt::CaseInsensitive) == 0 ||
-               args.compare(QStringLiteral("default"),
-                            Qt::CaseInsensitive) == 0) {
+    } else if (args.compare(QStringLiteral("reset"), Qt::CaseInsensitive) ==
+                   0 ||
+               args.compare(QStringLiteral("default"), Qt::CaseInsensitive) ==
+                   0) {
       supervisor_.UseDefaultModel(index);
     } else {
       const auto snapshot = supervisor_.ActiveSnapshot();
@@ -2419,10 +2464,10 @@ bool MainWindow::RunSlashCommand(const QString& text) {
         // Exact model first, so provider/model ids keep their slashes.
         for (const ModelProvider& candidate : snapshot->model_providers) {
           if (!requested_provider.isEmpty() &&
-              candidate.name.compare(requested_provider,
-                                     Qt::CaseInsensitive) != 0 &&
-              candidate.slug.compare(requested_provider,
-                                     Qt::CaseInsensitive) != 0) {
+              candidate.name.compare(requested_provider, Qt::CaseInsensitive) !=
+                  0 &&
+              candidate.slug.compare(requested_provider, Qt::CaseInsensitive) !=
+                  0) {
             continue;
           }
           if (candidate.models.contains(requested)) {
@@ -2466,8 +2511,7 @@ bool MainWindow::RunSlashCommand(const QString& text) {
         supervisor_.RefreshModelOptions(index);
         supervisor_.Note(index, QStringLiteral("Loading models; try again"));
       } else {
-        supervisor_.Note(index,
-                         QStringLiteral("unknown model: %1").arg(args));
+        supervisor_.Note(index, QStringLiteral("unknown model: %1").arg(args));
         status_bar_->ShowTransient(
             QStringLiteral("unknown model: %1").arg(args));
       }
@@ -2500,12 +2544,12 @@ bool MainWindow::RunSlashCommand(const QString& text) {
     const QString requested = args.trimmed();
     if (requested.isEmpty()) {
       SetThemeMode(mode_ == ThemeMode::kLight ? ThemeMode::kDark
-                                             : ThemeMode::kLight);
+                                              : ThemeMode::kLight);
     } else if (requested.compare(QStringLiteral("light"),
                                  Qt::CaseInsensitive) == 0) {
       SetThemeMode(ThemeMode::kLight);
-    } else if (requested.compare(QStringLiteral("dark"),
-                                 Qt::CaseInsensitive) == 0) {
+    } else if (requested.compare(QStringLiteral("dark"), Qt::CaseInsensitive) ==
+               0) {
       SetThemeMode(ThemeMode::kDark);
     } else {
       QString preset_id;
@@ -2540,8 +2584,7 @@ bool MainWindow::RunSlashCommand(const QString& text) {
 
 void MainWindow::ApplySlashPrefill(const QString& profile,
                                    const QString& session_id,
-                                   const QString& text,
-                                   const QString& notice) {
+                                   const QString& text, const QString& notice) {
   const int active = supervisor_.active_index();
   if (active < 0 || supervisor_.ProfileName(active) != profile) {
     return;
@@ -2593,12 +2636,11 @@ void MainWindow::ShowSlashHelp() {
     if (normalized.isEmpty() || !seen.insert(normalized).second) {
       return;
     }
-    commands.push_back(
-        {label, description, QStringLiteral("Slash commands"),
-         [this, name = normalized]() {
-           composer_->SetText(name + QLatin1Char(' '));
-           composer_->FocusEditor();
-         }});
+    commands.push_back({label, description, QStringLiteral("Slash commands"),
+                        [this, name = normalized]() {
+                          composer_->SetText(name + QLatin1Char(' '));
+                          composer_->FocusEditor();
+                        }});
   };
   // Native descriptions win; the gateway catalog adds every quick/plugin/
   // bundle/skill command the session can actually dispatch.
@@ -2613,9 +2655,8 @@ void MainWindow::ShowSlashHelp() {
   if (snapshot) {
     for (const SlashEntry& command : snapshot->slash_commands) {
       add(command.name, command.name,
-          command.description.isEmpty()
-              ? QStringLiteral("Gateway command")
-              : command.description);
+          command.description.isEmpty() ? QStringLiteral("Gateway command")
+                                        : command.description);
     }
   }
   command_palette_->SetCommands(std::move(commands));
@@ -3025,17 +3066,15 @@ void MainWindow::ShowDetachedChat() {
   Composer* composer = detached_chat_->composer();
   if (const auto snapshot = supervisor_.ActiveSnapshot()) {
     composer->SetHistory(SessionComposerHistory(*snapshot));
-    SyncComposerDraft(composer, snapshot->name,
-                      snapshot->selected_session_id,
+    SyncComposerDraft(composer, snapshot->name, snapshot->selected_session_id,
                       QStringLiteral("detached-composer\x1f"),
                       &detached_composer_draft_key_);
   }
-  connect(composer, &Composer::DraftChanged, this,
-          [this](const QString& text) {
-            if (!detached_composer_draft_key_.isEmpty()) {
-              CacheInputDraft(detached_composer_draft_key_, text);
-            }
-          });
+  connect(composer, &Composer::DraftChanged, this, [this](const QString& text) {
+    if (!detached_composer_draft_key_.isEmpty()) {
+      CacheInputDraft(detached_composer_draft_key_, text);
+    }
+  });
   composer->SetHiddenModels(
       ParseHiddenModels(NativePref(QStringLiteral("native.model_visibility"))));
   composer->on_stop = [this]() { StopActiveSession(); };
@@ -3975,8 +4014,7 @@ void MainWindow::ActivateProfile(int index) {
     sidebar_->SetSnapshot(*snapshot);
     sidebar_->SetActiveIndex(index);
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model,
-                               snapshot->model_catalog_serial,
+                               snapshot->model, snapshot->model_catalog_serial,
                                snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
@@ -4060,8 +4098,7 @@ void MainWindow::Refresh() {
     tree.End();
     StallMonitor::Activity middle(QStringLiteral("refresh: view updates"));
     composer_->SetModelCatalog(snapshot->model_providers, snapshot->provider,
-                               snapshot->model,
-                               snapshot->model_catalog_serial,
+                               snapshot->model, snapshot->model_catalog_serial,
                                snapshot->model_catalog_error);
     composer_->SetReasoning(snapshot->reasoning_effort);
     composer_->SetUsage(snapshot->usage.context_used,
@@ -4138,16 +4175,15 @@ void MainWindow::RefreshProfileRoster() {
         const int previous_count = supervisor_.profile_count();
         QHash<QString, QString> drafts_by_name;
         for (int index = 0;
-             index < previous_count &&
-             index < static_cast<int>(drafts_.size());
+             index < previous_count && index < static_cast<int>(drafts_.size());
              ++index) {
           drafts_by_name.insert(supervisor_.ProfileName(index),
                                 drafts_[static_cast<std::size_t>(index)]);
         }
         if (previous_count > 0) {
-          drafts_by_name.insert(supervisor_.ProfileName(
-                                    supervisor_.active_index()),
-                                composer_->Text());
+          drafts_by_name.insert(
+              supervisor_.ProfileName(supervisor_.active_index()),
+              composer_->Text());
         }
         if (!supervisor_.RefreshProfileRoster(*endpoint)) {
           return;
@@ -4186,10 +4222,9 @@ void MainWindow::UpdateSidebarChips() {
     chip.is_default = supervisor_.IsDefault(index);
     chip.unread = snapshot ? snapshot->unread : 0;
     chip.connected = snapshot ? snapshot->connected : false;
-    const bool streaming =
-        snapshot && !snapshot->messages.empty() &&
-        (snapshot->messages.back().streaming ||
-         snapshot->messages.back().reasoning_streaming);
+    const bool streaming = snapshot && !snapshot->messages.empty() &&
+                           (snapshot->messages.back().streaming ||
+                            snapshot->messages.back().reasoning_streaming);
     chip.running = snapshot && (snapshot->running || streaming);
     running_signature.append(chip.running ? QLatin1Char('1')
                                           : QLatin1Char('0'));
@@ -4304,8 +4339,7 @@ void MainWindow::QueuePromptText(const QString& text) {
   SyncComposerQueueBadge(running ? pending : -1);
 }
 
-void MainWindow::StartBackgroundPrompt(const QString& text,
-                                       const QString& verb,
+void MainWindow::StartBackgroundPrompt(const QString& text, const QString& verb,
                                        Supervisor::SteerCallback done) {
   const QString trimmed = text.trimmed();
   if (trimmed.isEmpty()) {
@@ -4326,9 +4360,9 @@ void MainWindow::StartBackgroundPrompt(const QString& text,
     }
     return;
   }
-  const QString normalized =
-      verb == QStringLiteral("btw") ? QStringLiteral("btw")
-                                    : QStringLiteral("background");
+  const QString normalized = verb == QStringLiteral("btw")
+                                 ? QStringLiteral("btw")
+                                 : QStringLiteral("background");
   const QString session_id = snapshot->selected_session_id;
   RememberComposerInput(trimmed);
   QJsonObject params{
@@ -4341,8 +4375,8 @@ void MainWindow::StartBackgroundPrompt(const QString& text,
   status_bar_->ShowTransient(QStringLiteral("Starting background task…"));
   supervisor_.RequestRpc(
       active, QStringLiteral("prompt.") + normalized, params,
-      [this, active, normalized, trimmed,
-       session_id, done](const QJsonObject& result, const QString& error) {
+      [this, active, normalized, trimmed, session_id, done](
+          const QJsonObject& result, const QString& error) {
         if (!error.isEmpty()) {
           const QString message =
               QStringLiteral("Background task failed to start: %1").arg(error);
@@ -4355,8 +4389,8 @@ void MainWindow::StartBackgroundPrompt(const QString& text,
         const QString task_id =
             result.value(QStringLiteral("task_id")).toString().trimmed();
         if (task_id.isEmpty()) {
-          const QString message = QStringLiteral(
-              "Background task started without a task id");
+          const QString message =
+              QStringLiteral("Background task started without a task id");
           status_bar_->ShowTransient(message);
           if (done) {
             done(false, message);
@@ -4543,43 +4577,37 @@ void MainWindow::ShowQueuedPromptsDialog() {
   dialog.on_cancel_server = cancel_server;
   // Injecting is an explicit jump to a fresh turn. Follow it even when the
   // transcript was scrolled up so the new user bubble is visible immediately.
-  const auto follow_injected =
-      [this](PromptHistoryDialog::ActionDone done) {
-        return [this, done = std::move(done)](bool ok,
-                                              const QString& message) {
-          if (ok) {
-            chat_view_->SetFollowBottom(true);
-            chat_view_->ScrollToBottom();
-          }
-          done(ok, message);
-        };
-      };
-  dialog.on_send_server =
-      [this, cancel_server, follow_injected, profile_index](
-          const PromptHistoryDialog::ServerPrompt& prompt,
-          PromptHistoryDialog::ActionDone done) {
-        const QString text = prompt.text;
-        const bool queued =
-            !prompt.steering && prompt.status != QStringLiteral("terminal");
-        if (!queued) {
-          supervisor_.SendPrompt(profile_index, text, follow_injected(done));
-          return;
-        }
-        // Remove the gateway-owned admission before submitting the same text
-        // as a fresh prompt; otherwise it would run once from the queue and
-        // again from this send.
-        cancel_server(
-            prompt,
-            [this, profile_index, text, follow_injected, done](
-                bool ok, const QString& message) {
-              if (!ok) {
-                done(false, message);
-                return;
-              }
-              supervisor_.SendPrompt(profile_index, text,
-                                     follow_injected(done));
-            });
-      };
+  const auto follow_injected = [this](PromptHistoryDialog::ActionDone done) {
+    return [this, done = std::move(done)](bool ok, const QString& message) {
+      if (ok) {
+        chat_view_->SetFollowBottom(true);
+        chat_view_->ScrollToBottom();
+      }
+      done(ok, message);
+    };
+  };
+  dialog.on_send_server = [this, cancel_server, follow_injected, profile_index](
+                              const PromptHistoryDialog::ServerPrompt& prompt,
+                              PromptHistoryDialog::ActionDone done) {
+    const QString text = prompt.text;
+    const bool queued =
+        !prompt.steering && prompt.status != QStringLiteral("terminal");
+    if (!queued) {
+      supervisor_.SendPrompt(profile_index, text, follow_injected(done));
+      return;
+    }
+    // Remove the gateway-owned admission before submitting the same text
+    // as a fresh prompt; otherwise it would run once from the queue and
+    // again from this send.
+    cancel_server(prompt, [this, profile_index, text, follow_injected, done](
+                              bool ok, const QString& message) {
+      if (!ok) {
+        done(false, message);
+        return;
+      }
+      supervisor_.SendPrompt(profile_index, text, follow_injected(done));
+    });
+  };
   dialog.on_send_local = [this, follow_injected, profile_index](
                              const QString& text,
                              PromptHistoryDialog::ActionDone done) {
@@ -4598,11 +4626,11 @@ void MainWindow::ShowQueuedPromptsDialog() {
   dialog.on_send_background =
       [this](const PromptHistoryDialog::BackgroundPrompt& prompt,
              PromptHistoryDialog::ActionDone done) {
-        StartBackgroundPrompt(
-            prompt.text,
-            prompt.verb == QStringLiteral("btw") ? QStringLiteral("btw")
-                                                 : QStringLiteral("background"),
-            std::move(done));
+        StartBackgroundPrompt(prompt.text,
+                              prompt.verb == QStringLiteral("btw")
+                                  ? QStringLiteral("btw")
+                                  : QStringLiteral("background"),
+                              std::move(done));
       };
 
   // The backend queue changes while the modal is open (a queued prompt drains,
@@ -4788,12 +4816,12 @@ std::vector<ProjectNode> MainWindow::SidebarProjectRows() const {
 }
 
 void MainWindow::RefreshSidebarProjectRows() {
-  if (sidebar_ == nullptr || (project_state_.projects.empty() &&
-                              project_state_.tree.empty())) {
+  if (sidebar_ == nullptr ||
+      (project_state_.projects.empty() && project_state_.tree.empty())) {
     return;
   }
-  const std::vector<ProjectNode> visible = FilterVisibleProjects(
-      SidebarProjectRows(), dismissed_auto_project_ids_);
+  const std::vector<ProjectNode> visible =
+      FilterVisibleProjects(SidebarProjectRows(), dismissed_auto_project_ids_);
   sidebar_->SetProjects(visible, project_scope_, project_state_.active_id,
                         project_state_.available);
 }
@@ -5081,8 +5109,7 @@ void MainWindow::EnsureSessionForProjectScope() {
       break;
     }
   }
-  const QStringList recency =
-      RecencyOrderedSessionIds(snapshot->sessions);
+  const QStringList recency = RecencyOrderedSessionIds(snapshot->sessions);
 
   // Resolve against the same reconciled rows the sidebar shows. Raw
   // `projects.tree` can put a chat in the parent project (or omit a
@@ -5239,8 +5266,8 @@ void MainWindow::EditProject(const ProjectInfo& project) {
           folder_params.insert(QStringLiteral("profile"), profile);
           supervisor_.RequestRpc(
               index, QStringLiteral("projects.add_folder"), folder_params,
-              [this, index, profile, remaining,
-               errors](const QJsonObject&, const QString& folder_error) {
+              [this, index, profile, remaining, errors](
+                  const QJsonObject&, const QString& folder_error) {
                 if (!folder_error.isEmpty()) {
                   errors->push_back(folder_error);
                 }
@@ -5558,8 +5585,8 @@ void MainWindow::HandleProjectAction(const QString& project_id,
       return;
     }
     const int delta = action == QStringLiteral("move_up") ? -1 : 1;
-    const int next = std::clamp(index + delta, 0,
-                                static_cast<int>(ids.size()) - 1);
+    const int next =
+        std::clamp(index + delta, 0, static_cast<int>(ids.size()) - 1);
     if (next == index) {
       return;
     }
@@ -5858,15 +5885,13 @@ void MainWindow::UpdateComposerHistory(const ProfileSnapshot& snapshot) {
   }
 }
 
-void MainWindow::SyncComposerDraft(Composer* composer,
-                                   const QString& profile,
+void MainWindow::SyncComposerDraft(Composer* composer, const QString& profile,
                                    const QString& session_id,
                                    const QString& prefix, QString* key) {
   if (composer == nullptr || key == nullptr) {
     return;
   }
-  const QString next =
-      prefix + profile + QLatin1Char('\x1f') + session_id;
+  const QString next = prefix + profile + QLatin1Char('\x1f') + session_id;
   if (*key == next) {
     return;
   }
@@ -5896,21 +5921,17 @@ void MainWindow::SyncComposerDraft(const ProfileSnapshot& snapshot) {
                     QStringLiteral("composer\x1f"), &composer_draft_key_);
 }
 
-void MainWindow::SyncDetachedComposerDraft(
-    const ProfileSnapshot& snapshot) {
+void MainWindow::SyncDetachedComposerDraft(const ProfileSnapshot& snapshot) {
   if (detached_chat_ == nullptr || detached_chat_->composer() == nullptr) {
     return;
   }
-  SyncComposerDraft(detached_chat_->composer(), snapshot.name,
-                    snapshot.selected_session_id,
-                    QStringLiteral("detached-composer\x1f"),
-                    &detached_composer_draft_key_);
+  SyncComposerDraft(
+      detached_chat_->composer(), snapshot.name, snapshot.selected_session_id,
+      QStringLiteral("detached-composer\x1f"), &detached_composer_draft_key_);
 }
 
-QString MainWindow::ComposerHistoryKey(
-    const ProfileSnapshot& snapshot) const {
-  return ComposerHistoryScopeKey(snapshot.name,
-                                 snapshot.selected_session_id);
+QString MainWindow::ComposerHistoryKey(const ProfileSnapshot& snapshot) const {
+  return ComposerHistoryScopeKey(snapshot.name, snapshot.selected_session_id);
 }
 
 void MainWindow::LoadComposerSessionHistory() {
@@ -5958,13 +5979,13 @@ void MainWindow::SaveComposerSessionHistory() {
     }
     root.insert(it.key(), entries);
   }
-  SetNativePref(QStringLiteral("native.composer_session_history"),
-                QString::fromUtf8(
-                    QJsonDocument(root).toJson(QJsonDocument::Compact)));
+  SetNativePref(
+      QStringLiteral("native.composer_session_history"),
+      QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
 }
 
-void MainWindow::BackfillComposerSessionHistory(
-    const QString& session_key, const QStringList& entries) {
+void MainWindow::BackfillComposerSessionHistory(const QString& session_key,
+                                                const QStringList& entries) {
   QStringList& ring = composer_session_history_[session_key];
   // A session page starts with the newest prompts. Later pages add older rows,
   // so append what is missing instead of reordering prompts the user just
@@ -6203,11 +6224,12 @@ void MainWindow::CheckProfileCompletions() {
       deferred_completion_notices_.remove(
           DeferredCompletionKey(snapshot->name, completion.session_id));
       if (!CompletionNoticeIsCurrent(*snapshot, completion, now_ms)) {
-        qInfo("skipping stale completion notification profile=%s "
-              "session=%.12s age_ms=%lld",
-              qUtf8Printable(snapshot->name),
-              qUtf8Printable(completion.session_id),
-              static_cast<qint64>(now_ms - completion.created_ms));
+        qInfo(
+            "skipping stale completion notification profile=%s "
+            "session=%.12s age_ms=%lld",
+            qUtf8Printable(snapshot->name),
+            qUtf8Printable(completion.session_id),
+            static_cast<qint64>(now_ms - completion.created_ms));
         continue;
       }
       OnGenerationFinished(*snapshot, completion, index);
@@ -6228,10 +6250,9 @@ void MainWindow::CheckProfileCompletions() {
     // old turn finishing; the worker owns background completion notices.
     const bool same_turn_session = RunningClaimMatchesSelectedSession(
         running_session, snapshot->selected_session_id);
-    const QString current_session =
-        snapshot->running_session_id.isEmpty()
-            ? snapshot->selected_session_id
-            : snapshot->running_session_id;
+    const QString current_session = snapshot->running_session_id.isEmpty()
+                                        ? snapshot->selected_session_id
+                                        : snapshot->running_session_id;
     const bool claim_changed =
         !current_session.isEmpty() &&
         (running_session_by_profile_.count(profile) == 0 ||
@@ -6243,8 +6264,7 @@ void MainWindow::CheckProfileCompletions() {
           running_session_by_profile_.count(profile) > 0 &&
           running_session_by_profile_[profile] == current_session;
       if (!same_claim) {
-        run_started_by_profile_[profile] =
-            QDateTime::currentMSecsSinceEpoch();
+        run_started_by_profile_[profile] = QDateTime::currentMSecsSinceEpoch();
         running_session_by_profile_[profile] = current_session;
       }
     } else if (!running && was_running && same_turn_session) {
@@ -6253,9 +6273,9 @@ void MainWindow::CheckProfileCompletions() {
                                  : 0;
       const qint64 elapsed =
           started > 0 ? QDateTime::currentMSecsSinceEpoch() - started : 0;
-      const QString finished_session =
-          running_session.isEmpty() ? snapshot->selected_session_id
-                                    : running_session;
+      const QString finished_session = running_session.isEmpty()
+                                           ? snapshot->selected_session_id
+                                           : running_session;
       // The worker queues a notice for every normal message.complete. This
       // transition is only a fallback for a turn that ended without one (for
       // example a resume after the socket dropped). Do not announce twice.
@@ -6299,11 +6319,11 @@ void MainWindow::CheckProfileCompletions() {
           if (current->selected_session_id != completion.session_id) {
             return;
           }
-          const bool still_running = current->running ||
-                                     (!current->messages.empty() &&
-                                      (current->messages.back().streaming ||
-                                       current->messages.back()
-                                           .reasoning_streaming));
+          const bool still_running =
+              current->running ||
+              (!current->messages.empty() &&
+               (current->messages.back().streaming ||
+                current->messages.back().reasoning_streaming));
           if (still_running) {
             return;
           }
@@ -6387,9 +6407,9 @@ void MainWindow::ApplyRunIndicators(const ProfileSnapshot& snapshot) {
   }
 }
 
-void MainWindow::OnGenerationFinished(
-    const ProfileSnapshot& snapshot, const TurnCompletionNotice& completion,
-    int profile_index) {
+void MainWindow::OnGenerationFinished(const ProfileSnapshot& snapshot,
+                                      const TurnCompletionNotice& completion,
+                                      int profile_index) {
   const QString seconds =
       QString::number(completion.elapsed_ms / 1000.0, 'f', 1);
   const QString session_id = completion.session_id.isEmpty()
@@ -6419,9 +6439,8 @@ void MainWindow::OnGenerationFinished(
   if (completion_flash_enabled_) {
     title_bar_->Flash();
   }
-  const NotificationKind kind = completion.failed
-                                    ? NotificationKind::kTurnError
-                                    : NotificationKind::kTurnDone;
+  const NotificationKind kind = completion.failed ? NotificationKind::kTurnError
+                                                  : NotificationKind::kTurnDone;
   const QString session_name = SessionNotificationName(snapshot, session_id);
   const QString throttle_key = NotificationKindId(kind) + QLatin1Char(':') +
                                snapshot.name + QLatin1Char(':') + session_id;
@@ -6447,15 +6466,14 @@ void MainWindow::OnGenerationFinished(
     const QString body =
         kind == NotificationKind::kTurnError
             ? (prompt_summary.isEmpty()
-                   ? QStringLiteral("%1: %2")
-                         .arg(session_name, failure_text.left(180))
+                   ? QStringLiteral("%1: %2").arg(session_name,
+                                                  failure_text.left(180))
                    : QStringLiteral("%1 \u2014 %2")
                          .arg(prompt_summary, failure_text.left(180)))
-            : (prompt_summary.isEmpty()
-                   ? QStringLiteral("%1 finished in %2s")
-                         .arg(session_name, seconds)
-                   : QStringLiteral("%1 \u00b7 %2s")
-                         .arg(prompt_summary, seconds));
+            : (prompt_summary.isEmpty() ? QStringLiteral("%1 finished in %2s")
+                                              .arg(session_name, seconds)
+                                        : QStringLiteral("%1 \u00b7 %2s")
+                                              .arg(prompt_summary, seconds));
     NotificationTarget target;
     target.profile = snapshot.name;
     target.session_id = session_id;
@@ -6516,8 +6534,7 @@ void MainWindow::NotifyPendingRequests(const ProfileSnapshot& snapshot) {
     NotificationTarget target;
     target.profile = snapshot.name;
     target.session_id = request.session_id;
-    target.project_id =
-        NotificationProjectId(snapshot, request.session_id);
+    target.project_id = NotificationProjectId(snapshot, request.session_id);
     QString error;
     notifications_->ShowFor(target, title, body, prefs.mute_sounds, &error);
   }

@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "src/background_task.h"
 #include "src/gateway_http.h"
@@ -579,8 +580,8 @@ void Supervisor::FetchGatewayVersionAsync() {
                                 endpoint);
         QJsonDocument status;
         QString error;
-        if (!status_http.GetJson(QStringLiteral("/api/status"), &status,
-                                 &error, false)) {
+        if (!status_http.GetJson(QStringLiteral("/api/status"), &status, &error,
+                                 false)) {
           result.error = error;
           return result;
         }
@@ -831,8 +832,7 @@ void Supervisor::Interrupt(int index) {
   // react instantly and a relay that never answers cannot strand the chat.
   if (entry.worker != nullptr) {
     QMetaObject::invokeMethod(entry.worker, "NoteStopRequested",
-                              Qt::QueuedConnection,
-                              Q_ARG(QString, session_id));
+                              Qt::QueuedConnection, Q_ARG(QString, session_id));
   }
   if (!session_id.isEmpty() && StartRelay(&entry)) {
     // Capture the claim identity now, on the UI thread. The relay must not
@@ -861,8 +861,7 @@ void Supervisor::Stop(int index) {
       entry.worker == nullptr ? -1 : entry.worker->ExecutionGeneration();
   if (entry.worker != nullptr) {
     QMetaObject::invokeMethod(entry.worker, "NoteStopRequested",
-                              Qt::QueuedConnection,
-                              Q_ARG(QString, session_id));
+                              Qt::QueuedConnection, Q_ARG(QString, session_id));
   }
   if (!session_id.isEmpty() && StartRelay(&entry)) {
     // Capture both the session and its claim generation before the worker can
@@ -955,6 +954,18 @@ void Supervisor::FetchSettings(int index) {
   if (worker != nullptr) {
     QMetaObject::invokeMethod(
         worker, [worker]() { worker->FetchSettings(); }, Qt::QueuedConnection);
+  }
+}
+
+void Supervisor::FetchProviderAuthStatus(int index) {
+  if (index < 0 || index >= profile_count()) {
+    return;
+  }
+  ProfileWorker* worker = entries_[static_cast<std::size_t>(index)].worker;
+  if (worker != nullptr) {
+    QMetaObject::invokeMethod(
+        worker, [worker]() { worker->FetchProviderAuthStatus(); },
+        Qt::QueuedConnection);
   }
 }
 
@@ -1671,7 +1682,7 @@ void Supervisor::RequestRpc(int index, const QString& method,
 }
 
 void Supervisor::BranchSession(int index, const QString& session_id,
-                                qint64 through_message_id, RpcCallback done) {
+                               qint64 through_message_id, RpcCallback done) {
   if (index < 0 || index >= profile_count()) {
     done(QJsonObject(), QStringLiteral("No active profile"));
     return;

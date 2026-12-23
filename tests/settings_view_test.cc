@@ -2,8 +2,6 @@
 
 #include "src/settings_view.h"
 
-#include "src/client_identity.h"
-
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -34,6 +32,7 @@
 #include <vector>
 
 #include "src/appearance_prefs.h"
+#include "src/client_identity.h"
 #include "src/fallback_models.h"
 #include "src/native_prefs.h"
 #include "src/notification_prefs.h"
@@ -76,6 +75,9 @@ class SettingsViewTest : public QObject {
   void rendersDesktopSectionsAndSavesSparsePatch();
   void rendersAboutAndSessionPages();
   void rendersEveryDataPageFromSnapshot();
+  void usagePageSummarisesPeriodsAndTotals();
+  void inboxPageListsRunsAndWritesReadState();
+  void providersPageShowsStaleSignInHealth();
   void pageActionsRouteThroughWorkerCallback();
   void scheduledTaskRowsWrapAndUseIconActions();
   void capabilityToolsetsAreCheckboxes();
@@ -3849,10 +3851,12 @@ void SettingsViewTest::artifactsScrollSurvivesPageRebuild() {
   // runs, matching the viewport the old widget had.
   next_browser->setFixedHeight(180);
   QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
-  QTest::qWait(50);
-  QVERIFY(next_browser->verticalScrollBar()->maximum() > 0);
-  QCOMPARE(next_outer->verticalScrollBar()->value(), kept_outer);
-  QCOMPARE(next_browser->verticalScrollBar()->value(), kept_browser);
+  // The restore is applied on a posted layout pass, so wait for the value
+  // instead of sleeping a fixed 50 ms: on a busy machine the pass can land
+  // after that, which made this assertion flaky.
+  QTRY_VERIFY(next_browser->verticalScrollBar()->maximum() > 0);
+  QTRY_COMPARE(next_outer->verticalScrollBar()->value(), kept_outer);
+  QTRY_COMPARE(next_browser->verticalScrollBar()->value(), kept_browser);
 
   // Periodic profile snapshots can change the global revision without any
   // artifact-page data change. They must not rebuild this page or move it.
@@ -3884,7 +3888,8 @@ void SettingsViewTest::pluginPageSurvivesUnrelatedSnapshotRevisions() {
   QCoreApplication::processEvents();
 
   auto* page = view.findChild<QWidget*>(QStringLiteral("settingsPage:plugins"));
-  auto* toggle = view.findChild<QCheckBox*>(QStringLiteral("pluginToggle_core"));
+  auto* toggle =
+      view.findChild<QCheckBox*>(QStringLiteral("pluginToggle_core"));
   QVERIFY(page != nullptr);
   QVERIFY(toggle != nullptr);
   QPointer<QWidget> page_guard(page);
@@ -3967,11 +3972,11 @@ void SettingsViewTest::pluginsSearchAndPaging() {
          QStringLiteral("Catalog package %1").arg(i)},
         {QStringLiteral("installed"), false}});
   }
-  entries.append(QJsonObject{
-      {QStringLiteral("name"), QStringLiteral("zebra")},
-      {QStringLiteral("description"),
-       QStringLiteral("Unique catalog words for the haystack")},
-      {QStringLiteral("installed"), false}});
+  entries.append(
+      QJsonObject{{QStringLiteral("name"), QStringLiteral("zebra")},
+                  {QStringLiteral("description"),
+                   QStringLiteral("Unique catalog words for the haystack")},
+                  {QStringLiteral("installed"), false}});
   catalog.insert(QStringLiteral("entries"), entries);
   catalog_page.data.insert(QStringLiteral("catalog"), catalog);
 
@@ -3995,8 +4000,8 @@ void SettingsViewTest::pluginsSearchAndPaging() {
 
   auto* installed_search =
       view.findChild<QLineEdit*>(QStringLiteral("pluginsSearchInstalled"));
-  auto* installed_size = view.findChild<QComboBox*>(
-      QStringLiteral("pluginsInstalledPageSize"));
+  auto* installed_size =
+      view.findChild<QComboBox*>(QStringLiteral("pluginsInstalledPageSize"));
   auto* installed_next =
       view.findChild<QPushButton*>(QStringLiteral("pluginsInstalledNext"));
   auto* installed_summary =
@@ -4059,8 +4064,8 @@ void SettingsViewTest::pluginsSearchAndPaging() {
   settle();
   auto* next_search =
       view.findChild<QLineEdit*>(QStringLiteral("pluginsSearchInstalled"));
-  auto* next_size = view.findChild<QComboBox*>(
-      QStringLiteral("pluginsInstalledPageSize"));
+  auto* next_size =
+      view.findChild<QComboBox*>(QStringLiteral("pluginsInstalledPageSize"));
   QVERIFY(next_search != nullptr);
   QVERIFY(next_size != nullptr);
   QCOMPARE(next_search->text(), QStringLiteral("plugin24"));
@@ -4071,8 +4076,8 @@ void SettingsViewTest::pluginsSearchAndPaging() {
 
   auto* catalog_search =
       view.findChild<QLineEdit*>(QStringLiteral("pluginsSearchCatalog"));
-  auto* catalog_size = view.findChild<QComboBox*>(
-      QStringLiteral("pluginsCatalogPageSize"));
+  auto* catalog_size =
+      view.findChild<QComboBox*>(QStringLiteral("pluginsCatalogPageSize"));
   auto* catalog_next =
       view.findChild<QPushButton*>(QStringLiteral("pluginsCatalogNext"));
   auto* catalog_summary =
@@ -4123,8 +4128,8 @@ void SettingsViewTest::pluginsSearchAndPaging() {
   settle();
   auto* next_catalog_search =
       view.findChild<QLineEdit*>(QStringLiteral("pluginsSearchCatalog"));
-  auto* next_catalog_size = view.findChild<QComboBox*>(
-      QStringLiteral("pluginsCatalogPageSize"));
+  auto* next_catalog_size =
+      view.findChild<QComboBox*>(QStringLiteral("pluginsCatalogPageSize"));
   QVERIFY(next_catalog_search != nullptr);
   QVERIFY(next_catalog_size != nullptr);
   QCOMPARE(next_catalog_search->text(), QStringLiteral("catalog1"));
@@ -4142,8 +4147,7 @@ void SettingsViewTest::sessionsPageRebuildsWhenSessionListChanges() {
   view.OpenPage(QStringLiteral("sessions"));
   QCoreApplication::processEvents();
 
-  auto* list =
-      view.findChild<QListWidget*>(QStringLiteral("settingsSessions"));
+  auto* list = view.findChild<QListWidget*>(QStringLiteral("settingsSessions"));
   QVERIFY(list != nullptr);
   const int before = list->count();
   QPointer<QListWidget> list_guard(list);
@@ -4158,8 +4162,7 @@ void SettingsViewTest::sessionsPageRebuildsWhenSessionListChanges() {
   QCoreApplication::processEvents();
 
   QVERIFY(list_guard == nullptr);
-  auto* next =
-      view.findChild<QListWidget*>(QStringLiteral("settingsSessions"));
+  auto* next = view.findChild<QListWidget*>(QStringLiteral("settingsSessions"));
   QVERIFY(next != nullptr);
   QCOMPARE(next->count(), before + 1);
   bool found = false;
@@ -5214,6 +5217,282 @@ void SettingsViewTest::settingsSubpagesDeepLinkAndSearchFields() {
     }
   }
   QVERIFY(has_page);
+}
+
+void SettingsViewTest::usagePageSummarisesPeriodsAndTotals() {
+  hermes::ui::ProfileSnapshot snapshot = DataSnapshot();
+  hermes::ui::PageState usage;
+  usage.loaded = true;
+  usage.loading = false;
+  usage.data = QJsonObject{
+      {QStringLiteral("totals"),
+       QJsonObject{{QStringLiteral("total_input"), 2500000},
+                   {QStringLiteral("total_output"), 470000},
+                   {QStringLiteral("total_cache_read"), 814000000},
+                   {QStringLiteral("total_reasoning"), 845000},
+                   {QStringLiteral("total_estimated_cost"), 2.06},
+                   {QStringLiteral("total_sessions"), 424},
+                   {QStringLiteral("total_api_calls"), 7580}}},
+      {QStringLiteral("daily"),
+       QJsonArray{
+           QJsonObject{{QStringLiteral("day"), QStringLiteral("2026-12-23")},
+                       {QStringLiteral("input_tokens"), 1000},
+                       {QStringLiteral("output_tokens"), 500},
+                       {QStringLiteral("cache_read_tokens"), 500}},
+           QJsonObject{{QStringLiteral("day"), QStringLiteral("2026-12-24")},
+                       {QStringLiteral("input_tokens"), 4000},
+                       {QStringLiteral("output_tokens"), 1000},
+                       {QStringLiteral("cache_read_tokens"), 0}}}},
+      {QStringLiteral("by_model"),
+       QJsonArray{QJsonObject{
+           {QStringLiteral("model"), QStringLiteral("deepseek-v4.1-flash")},
+           {QStringLiteral("input_tokens"), 9900000},
+           {QStringLiteral("output_tokens"), 1960000},
+           {QStringLiteral("estimated_cost"), 0.0},
+           {QStringLiteral("sessions"), 266},
+           {QStringLiteral("api_calls"), 3708}}}},
+      {QStringLiteral("by_task"),
+       QJsonArray{QJsonObject{
+           {QStringLiteral("task"), QStringLiteral("title_generation")},
+           {QStringLiteral("input_tokens"), 890},
+           {QStringLiteral("output_tokens"), 49},
+           {QStringLiteral("estimated_cost"), 0.0},
+           {QStringLiteral("api_calls"), 3}}}},
+      {QStringLiteral("tools"),
+       QJsonArray{
+           QJsonObject{{QStringLiteral("tool"), QStringLiteral("terminal")},
+                       {QStringLiteral("count"), 5918},
+                       {QStringLiteral("percentage"), 69.2}}}},
+      {QStringLiteral("skills"),
+       QJsonObject{{QStringLiteral("summary"),
+                    QJsonObject{{QStringLiteral("total_skill_loads"), 26},
+                                {QStringLiteral("total_skill_edits"), 0},
+                                {QStringLiteral("distinct_skills_used"), 15}}},
+                   {QStringLiteral("top_skills"),
+                    QJsonArray{QJsonObject{
+                        {QStringLiteral("skill"),
+                         QStringLiteral("token-efficient-productivity")},
+                        {QStringLiteral("total_count"), 3}}}}}}};
+  snapshot.pages.insert(QStringLiteral("usage30d"), usage);
+
+  hermes::ui::PageContext context;
+  context.theme = hermes::ui::Theme::Light();
+  context.snapshot = &snapshot;
+  context.suppress_page_heading = true;
+  context.active_subpage = QStringLiteral("usage30d");
+  QString selected_section;
+  QString selected_subpage;
+  context.select_subpage = [&selected_section, &selected_subpage](
+                               const QString& section, const QString& subpage) {
+    selected_section = section;
+    selected_subpage = subpage;
+  };
+
+  QWidget* page =
+      hermes::ui::BuildDataPage(QStringLiteral("usage30d"), context, nullptr);
+  QVERIFY(page != nullptr);
+  QStringList labels;
+  for (QLabel* label : page->findChildren<QLabel*>()) {
+    labels.push_back(label->text());
+  }
+  const auto has = [&labels](const QString& text) {
+    return std::any_of(labels.begin(), labels.end(),
+                       [&text](const QString& value) { return value == text; });
+  };
+  QVERIFY(has(QStringLiteral("Last 30 days")));
+  QVERIFY(has(QStringLiteral("Estimated cost")));
+  // Totals come from the gateway's own accounting, formatted compactly.
+  QVERIFY(has(QStringLiteral("$2.06 · 424 sessions")));
+  QVERIFY(has(QStringLiteral("2.5M in · 470.0k out")));
+  QVERIFY(has(QStringLiteral("$2.06")) ||
+          has(QStringLiteral("$2.06 · 424 sessions")));
+  QVERIFY(has(QStringLiteral("deepseek-v4.1-flash")));
+  QVERIFY(has(QStringLiteral("Title generation")));
+  QVERIFY(has(QStringLiteral("terminal")));
+  QVERIFY(page->findChild<QWidget*>(QStringLiteral("usageChart")) != nullptr);
+  // The window is a route parameter: the chip switches the subpage, which is
+  // what makes the shell fetch /api/analytics/usage?days=7.
+  auto* chip =
+      page->findChild<QPushButton*>(QStringLiteral("usagePeriod_usage7d"));
+  QVERIFY(chip != nullptr);
+  QVERIFY(!chip->isChecked());
+  chip->click();
+  QCOMPARE(selected_section, QStringLiteral("usage"));
+  QCOMPARE(selected_subpage, QStringLiteral("usage7d"));
+  // Only the active window is checked; the shell rebuilds the page on the
+  // subpage change, which is where the new check state comes from.
+  QVERIFY(page->findChild<QPushButton*>(QStringLiteral("usagePeriod_usage30d"))
+              ->isChecked());
+
+  // A window whose answer has not landed says so instead of showing zeros.
+  hermes::ui::ProfileSnapshot empty = DataSnapshot();
+  context.snapshot = &empty;
+  QWidget* pending =
+      hermes::ui::BuildDataPage(QStringLiteral("usage7d"), context, nullptr);
+  QVERIFY(pending != nullptr);
+  labels.clear();
+  for (QLabel* label : pending->findChildren<QLabel*>()) {
+    labels.push_back(label->text());
+  }
+  QVERIFY(has(QStringLiteral("Loading usage from the gateway…")));
+}
+
+void SettingsViewTest::inboxPageListsRunsAndWritesReadState() {
+  hermes::ui::ProfileSnapshot snapshot = DataSnapshot();
+  hermes::ui::PageState inbox;
+  inbox.loaded = true;
+  inbox.data = QJsonObject{
+      {QStringLiteral("unread_count"), 1},
+      {QStringLiteral("items"),
+       QJsonArray{
+           QJsonObject{
+               {QStringLiteral("session_id"), QStringLiteral("cron-run-1")},
+               {QStringLiteral("job_id"), QStringLiteral("job1")},
+               {QStringLiteral("job_name"), QStringLiteral("Morning digest")},
+               {QStringLiteral("delivered_at"),
+                static_cast<double>(QDateTime::currentSecsSinceEpoch() - 120)},
+               {QStringLiteral("preview"),
+                QStringLiteral("3 new issues\nworth a look")},
+               {QStringLiteral("unread"), true},
+               {QStringLiteral("running"), false}},
+           QJsonObject{
+               {QStringLiteral("session_id"), QStringLiteral("cron-run-2")},
+               {QStringLiteral("job_name"), QStringLiteral("Backlog sweep")},
+               {QStringLiteral("delivered_at"),
+                static_cast<double>(QDateTime::currentSecsSinceEpoch() - 7200)},
+               {QStringLiteral("preview"), QString()},
+               {QStringLiteral("unread"), false},
+               {QStringLiteral("running"), true}}}}};
+  snapshot.pages.insert(QStringLiteral("inbox"), inbox);
+  snapshot.inbox_unread = 1;
+
+  hermes::ui::PageContext context;
+  context.theme = hermes::ui::Theme::Light();
+  context.snapshot = &snapshot;
+  context.suppress_page_heading = true;
+  QString opened;
+  context.open_session = [&opened](const QString& session_id) {
+    opened = session_id;
+  };
+  QString marked;
+  bool marked_read = false;
+  context.mark_inbox_read = [&marked, &marked_read](
+                                const QString& session_id, bool read,
+                                hermes::ui::PageJsonCallback done) {
+    marked = session_id;
+    marked_read = read;
+    done(QJsonObject(), QString());
+  };
+
+  QWidget* page =
+      hermes::ui::BuildDataPage(QStringLiteral("inbox"), context, nullptr);
+  QVERIFY(page != nullptr);
+  QStringList labels;
+  for (QLabel* label : page->findChildren<QLabel*>()) {
+    labels.push_back(label->text());
+  }
+  const auto label_with = [&labels](const QString& needle) {
+    return std::any_of(
+        labels.begin(), labels.end(),
+        [&needle](const QString& t) { return t.contains(needle); });
+  };
+  QVERIFY(label_with(QStringLiteral("2 results · 1 unread")));
+  QVERIFY(label_with(QStringLiteral("Morning digest")));
+  // The preview's newline is folded so one row stays one row.
+  QVERIFY(label_with(QStringLiteral("3 new issues worth a look")));
+  QVERIFY(label_with(QStringLiteral("Backlog sweep")));
+  QVERIFY(label_with(QStringLiteral("still running")));
+
+  auto* open =
+      page->findChild<QPushButton*>(QStringLiteral("inboxOpen_cron-run-1"));
+  QVERIFY(open != nullptr);
+  open->click();
+  QCOMPARE(opened, QStringLiteral("cron-run-1"));
+
+  // An unread row offers "Mark read"; the write is the backend watermark, so
+  // the request must carry the item's session id and the new value.
+  auto* read =
+      page->findChild<QPushButton*>(QStringLiteral("inboxRead_cron-run-1"));
+  QVERIFY(read != nullptr);
+  QCOMPARE(read->text(), QStringLiteral("Mark read"));
+  read->click();
+  QCOMPARE(marked, QStringLiteral("cron-run-1"));
+  QVERIFY(marked_read);
+  auto* unread_row =
+      page->findChild<QPushButton*>(QStringLiteral("inboxRead_cron-run-2"));
+  QVERIFY(unread_row != nullptr);
+  QCOMPARE(unread_row->text(), QStringLiteral("Mark unread"));
+
+  // An older gateway answers no inbox method: the page says so instead of
+  // showing an empty list as if nothing had run.
+  hermes::ui::ProfileSnapshot legacy = DataSnapshot();
+  hermes::ui::PageState unsupported;
+  unsupported.loaded = true;
+  unsupported.error = QStringLiteral("unknown_method: inbox.list");
+  legacy.pages.insert(QStringLiteral("inbox"), unsupported);
+  context.snapshot = &legacy;
+  QWidget* old =
+      hermes::ui::BuildDataPage(QStringLiteral("inbox"), context, nullptr);
+  QVERIFY(old != nullptr);
+  labels.clear();
+  for (QLabel* label : old->findChildren<QLabel*>()) {
+    labels.push_back(label->text());
+  }
+  QVERIFY(label_with(QStringLiteral("does not have an inbox yet")));
+}
+
+void SettingsViewTest::providersPageShowsStaleSignInHealth() {
+  hermes::ui::ProfileSnapshot snapshot = DataSnapshot();
+  hermes::ui::ProviderAuthHealth stale;
+  stale.provider = QStringLiteral("openai-codex");
+  stale.label = QStringLiteral("OpenAI Codex");
+  stale.reason = QStringLiteral("token_expired");
+  stale.detail = QStringLiteral("refresh token rejected");
+  stale.cli_command = QStringLiteral("hermes login openai-codex");
+  snapshot.provider_auth_health.push_back(stale);
+
+  hermes::ui::PageContext context;
+  context.theme = hermes::ui::Theme::Light();
+  context.snapshot = &snapshot;
+  context.suppress_page_heading = true;
+  QString refreshed;
+  context.refresh_provider_auth =
+      [&refreshed](const QString& provider, hermes::ui::PageJsonCallback done) {
+        refreshed = provider;
+        done(QJsonObject(), QString());
+      };
+
+  QWidget* page =
+      hermes::ui::BuildDataPage(QStringLiteral("providers"), context, nullptr);
+  QVERIFY(page != nullptr);
+  QVERIFY(page->findChild<QWidget*>(
+              QStringLiteral("providerAuthRow_openai-codex")) != nullptr);
+  QStringList labels;
+  for (QLabel* label : page->findChildren<QLabel*>()) {
+    labels.push_back(label->text());
+  }
+  QVERIFY(std::any_of(labels.begin(), labels.end(), [](const QString& text) {
+    return text.contains(QStringLiteral("OpenAI Codex · sign-in expired"));
+  }));
+  QVERIFY(std::any_of(labels.begin(), labels.end(), [](const QString& text) {
+    return text.contains(QStringLiteral("refresh token rejected")) &&
+           text.contains(QStringLiteral("hermes login openai-codex"));
+  }));
+  auto* refresh = page->findChild<QPushButton*>(
+      QStringLiteral("providerAuthRefresh_openai-codex"));
+  QVERIFY(refresh != nullptr);
+  QVERIFY(refresh->isEnabled());
+  refresh->click();
+  QCOMPARE(refreshed, QStringLiteral("openai-codex"));
+
+  // A healthy profile shows no sign-in block at all.
+  hermes::ui::ProfileSnapshot healthy = DataSnapshot();
+  context.snapshot = &healthy;
+  QWidget* clean =
+      hermes::ui::BuildDataPage(QStringLiteral("providers"), context, nullptr);
+  QVERIFY(clean != nullptr);
+  QVERIFY(clean->findChild<QWidget*>(
+              QStringLiteral("providerAuthRow_openai-codex")) == nullptr);
 }
 
 QTEST_MAIN(SettingsViewTest)

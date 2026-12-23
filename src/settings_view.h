@@ -55,6 +55,10 @@ class SettingsView : public QWidget {
   // asks the worker for one page at a time and renders PageState from the
   // snapshot.
   std::function<void(const QString& page)> on_page_request;
+  // OAuth sign-in health: refresh one provider (`provider.auth.refresh`), and
+  // read the whole catalog back (`provider.auth.status`).
+  std::function<void(const QString& provider, PageJsonCallback done)>
+      on_refresh_provider_auth;
   std::function<void(const QString& page, const QString& method,
                      const QString& path, const QJsonObject& body)>
       on_page_action;
@@ -90,6 +94,10 @@ class SettingsView : public QWidget {
       int outer_value, const std::vector<std::pair<QString, int>>& inner_values,
       quint64 generation);
   QString DataPageSignature(const QString& id) const;
+  // The page id the active section renders from. Usage has none of its own:
+  // the chosen period names the page, so `/api/analytics/usage?days=N` picks
+  // it.
+  QString DataPageId() const;
   void ShowPlaceholder(const QString& title, const QString& body);
   void ClearForm();
   QWidget* BuildField(const QString& key, const QJsonValue& value);

@@ -29,6 +29,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -558,6 +559,7 @@ void SettingsView::BuildNav() {
   add(QStringLiteral("Notifications"), QStringLiteral("notifications"));
   add(QStringLiteral("Keybinds"), QStringLiteral("keybinds"));
   add(QStringLiteral("Sessions"), QStringLiteral("sessions"));
+  add(QStringLiteral("Usage"), QStringLiteral("usage"));
   add(QStringLiteral("Plugins"), QStringLiteral("plugins"));
   add(QStringLiteral("Billing"), QStringLiteral("billing"));
   add(QStringLiteral("Scheduled tasks"), QStringLiteral("cron"));
@@ -631,7 +633,7 @@ void SettingsView::SetSnapshot(const ProfileSnapshot& snapshot) {
   const bool revision_changed = snapshot_.revision != last_revision_;
   const bool artifacts_page_unchanged =
       active_id_ == QStringLiteral("artifacts") &&
-      DataPageSignature(active_id_) == active_page_signature_;
+      DataPageSignature(DataPageId()) == active_page_signature_;
   last_revision_ = snapshot_.revision;
 
   if (!snapshot_.config_loaded) {
@@ -662,7 +664,7 @@ void SettingsView::SetSnapshot(const ProfileSnapshot& snapshot) {
     // unrelated page fetch must not wipe a form the reader is using.
     const bool page_unchanged =
         IsDataPage(active_id_) &&
-        DataPageSignature(active_id_) == active_page_signature_;
+        DataPageSignature(DataPageId()) == active_page_signature_;
     if (!artifacts_page_unchanged && !page_unchanged) {
       RebuildForm();
     }
@@ -770,8 +772,8 @@ void SettingsView::Open() {
   }
   BuildNav();
   if (IsDataPage(active_id_) && on_page_request &&
-      !snapshot_.pages.contains(active_id_)) {
-    on_page_request(active_id_);
+      !snapshot_.pages.contains(DataPageId())) {
+    on_page_request(DataPageId());
   }
   if (active_id_ == QStringLiteral("memory") && on_page_request &&
       !snapshot_.pages.contains(QStringLiteral("memory"))) {
@@ -961,6 +963,21 @@ void SettingsView::ScheduleFormScrollRestore(
   }
 }
 
+QString SettingsView::DataPageId() const {
+  // Usage reads one route per period (`/api/analytics/usage?days=N`), so the
+  // section has no page id of its own: the chosen period names the page and
+  // carries its own PageState. Everything else is the section id.
+  if (active_id_ == QStringLiteral("usage")) {
+    const QString subpage = subpage_by_section_.value(active_id_);
+    if (subpage == QStringLiteral("usage7d") ||
+        subpage == QStringLiteral("usage90d")) {
+      return subpage;
+    }
+    return QStringLiteral("usage30d");
+  }
+  return active_id_;
+}
+
 QString SettingsView::DataPageSignature(const QString& id) const {
   const auto page_state = [this](const QString& page) {
     QJsonObject state;
@@ -982,8 +999,8 @@ QString SettingsView::DataPageSignature(const QString& id) const {
   // so a fetch result still replaces the page even when the global revision
   // did not change.
   if (id == QStringLiteral("plugins")) {
-    state.insert(QStringLiteral("catalog"), page_state(QStringLiteral(
-                                                "plugincatalog")));
+    state.insert(QStringLiteral("catalog"),
+                 page_state(QStringLiteral("plugincatalog")));
   } else if (id == QStringLiteral("about")) {
     state.insert(QStringLiteral("update"),
                  page_state(QStringLiteral("update")));
@@ -1040,10 +1057,10 @@ QString SettingsView::DataPageSignature(const QString& id) const {
           {QStringLiteral("output_tokens"),
            static_cast<double>(row.output_tokens)},
           {QStringLiteral("tool_count"), row.tool_count},
-          {QStringLiteral("files_read"), QJsonArray::fromStringList(
-                                             row.files_read)},
-          {QStringLiteral("files_written"), QJsonArray::fromStringList(
-                                                row.files_written)},
+          {QStringLiteral("files_read"),
+           QJsonArray::fromStringList(row.files_read)},
+          {QStringLiteral("files_written"),
+           QJsonArray::fromStringList(row.files_written)},
           {QStringLiteral("stream"), stream},
           {QStringLiteral("summary"), row.summary},
           {QStringLiteral("current_tool"), row.current_tool},
@@ -1076,15 +1093,14 @@ QString SettingsView::DataPageSignature(const QString& id) const {
       providers.append(QJsonObject{
           {QStringLiteral("name"), provider.name},
           {QStringLiteral("slug"), provider.slug},
-          {QStringLiteral("models"), QJsonArray::fromStringList(
-                                         provider.models)},
+          {QStringLiteral("models"),
+           QJsonArray::fromStringList(provider.models)},
       });
     }
     state.insert(QStringLiteral("model_providers"), providers);
   }
   if (id == QStringLiteral("about")) {
-    state.insert(QStringLiteral("gateway_version"),
-                 snapshot_.gateway_version);
+    state.insert(QStringLiteral("gateway_version"), snapshot_.gateway_version);
     state.insert(QStringLiteral("label"), snapshot_.label);
     state.insert(QStringLiteral("home"), snapshot_.home);
   }
@@ -1094,15 +1110,14 @@ QString SettingsView::DataPageSignature(const QString& id) const {
   }
   const QByteArray compact =
       QJsonDocument(state).toJson(QJsonDocument::Compact);
-  return QString::fromLatin1(
-      Digest(compact, QCryptographicHash::Sha1).toHex());
+  return QString::fromLatin1(Digest(compact, QCryptographicHash::Sha1).toHex());
 }
 
 void SettingsView::RebuildForm() {
   if (!form_layout_) {
     return;
   }
-  active_page_signature_ = DataPageSignature(active_id_);
+  active_page_signature_ = DataPageSignature(DataPageId());
   // Form rebuilds are frequent: config saves, page revisions and subpage
   // switches all replace the whole page. Keep the reader's place when the
   // same section is rebuilt, but start a newly opened section at the top.
@@ -1140,14 +1155,32 @@ void SettingsView::RebuildForm() {
     };
     context.send_notification = on_send_notification;
     context.plugins_state = &plugins_page_state_;
+    context.refresh_provider_auth = on_refresh_provider_auth;
+    context.active_subpage = subpage_by_section_.value(active_id_);
+    context.select_subpage = [this](const QString& section,
+                                    const QString& subpage) {
+      if (subpage_by_section_.value(section) == subpage) {
+        return;
+      }
+      subpage_by_section_[section] = subpage;
+      RebuildForm();
+      if (on_page_request) {
+        const QString page =
+            section == QStringLiteral("usage") ? DataPageId() : subpage;
+        if (!snapshot_.pages.contains(page)) {
+          on_page_request(page);
+        }
+      }
+    };
 
     building_ = true;
     ClearForm();
-    QWidget* page = BuildDataPage(active_id_, context, form_);
+    const QString data_page = DataPageId();
+    QWidget* page = BuildDataPage(data_page, context, form_);
     if (page != nullptr) {
       form_layout_->addWidget(page);
     } else {
-      ShowPlaceholder(QStringLiteral("Unknown section"), active_id_);
+      ShowPlaceholder(QStringLiteral("Unknown section"), data_page);
     }
     form_layout_->addStretch(1);
     building_ = false;

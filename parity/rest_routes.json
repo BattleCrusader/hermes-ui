@@ -1,11 +1,11 @@
 {
   "summary": {
-    "backend_routes": 307,
-    "native_routes": 137,
-    "matched": 148,
-    "gaps": 159,
-    "native_only": 3,
-    "test_references": 13
+    "backend_routes": 365,
+    "native_routes": 145,
+    "matched": 153,
+    "gaps": 212,
+    "native_only": 4,
+    "test_references": 16
   },
   "routes": [
     {
@@ -37,6 +37,24 @@
       "path": "/api/files",
       "normalized": "/api/files",
       "native": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/gateway-connections/{connection_id}",
+      "normalized": "/api/gateway-connections/{}",
+      "native": false
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/gateway-connections/{connection_id}/oauth",
+      "normalized": "/api/gateway-connections/{}/oauth",
+      "native": false
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/gateway-connections/{connection_id}/ssh",
+      "normalized": "/api/gateway-connections/{}/ssh",
+      "native": false
     },
     {
       "method": "DELETE",
@@ -112,6 +130,12 @@
     },
     {
       "method": "DELETE",
+      "path": "/api/providers/oauth/{provider_id}/accounts/{entry_id}",
+      "normalized": "/api/providers/oauth/{}/accounts/{}",
+      "native": false
+    },
+    {
+      "method": "DELETE",
       "path": "/api/sessions/empty",
       "normalized": "/api/sessions/empty",
       "native": true
@@ -144,7 +168,7 @@
       "method": "GET",
       "path": "/api/analytics/usage",
       "normalized": "/api/analytics/usage",
-      "native": false
+      "native": true
     },
     {
       "method": "GET",
@@ -156,6 +180,12 @@
       "method": "GET",
       "path": "/api/audio/voice-config",
       "normalized": "/api/audio/voice-config",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/audio/voice-live/gemini/models",
+      "normalized": "/api/audio/voice-live/gemini/models",
       "native": false
     },
     {
@@ -172,6 +202,18 @@
     },
     {
       "method": "GET",
+      "path": "/api/cloud/agents",
+      "normalized": "/api/cloud/agents",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/cloud/machines",
+      "normalized": "/api/cloud/machines",
+      "native": false
+    },
+    {
+      "method": "GET",
       "path": "/api/config",
       "normalized": "/api/config",
       "native": true
@@ -180,6 +222,12 @@
       "method": "GET",
       "path": "/api/config/defaults",
       "normalized": "/api/config/defaults",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/config/issues",
+      "normalized": "/api/config/issues",
       "native": false
     },
     {
@@ -217,6 +265,12 @@
       "path": "/api/cron/jobs",
       "normalized": "/api/cron/jobs",
       "native": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/cron/jobs/paused/{draft_id}",
+      "normalized": "/api/cron/jobs/paused/{}",
+      "native": false
     },
     {
       "method": "GET",
@@ -352,6 +406,12 @@
     },
     {
       "method": "GET",
+      "path": "/api/fs/export-report/preflight",
+      "normalized": "/api/fs/export-report/preflight",
+      "native": false
+    },
+    {
+      "method": "GET",
       "path": "/api/fs/git-root",
       "normalized": "/api/fs/git-root",
       "native": true
@@ -373,6 +433,42 @@
       "path": "/api/fs/read-text",
       "normalized": "/api/fs/read-text",
       "native": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/fs/stat",
+      "normalized": "/api/fs/stat",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/gateway-connections",
+      "normalized": "/api/gateway-connections",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/gateway-connections/{connection_id}/oauth",
+      "normalized": "/api/gateway-connections/{}/oauth",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/gateway-connections/{connection_id}/ssh",
+      "normalized": "/api/gateway-connections/{}/ssh",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/gateway/migrate/backends/plan",
+      "normalized": "/api/gateway/migrate/backends/plan",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/gateway/migrate/backends/status",
+      "normalized": "/api/gateway/migrate/backends/status",
+      "native": false
     },
     {
       "method": "GET",
@@ -402,6 +498,12 @@
       "method": "GET",
       "path": "/api/git/gh-auth",
       "normalized": "/api/git/gh-auth",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/git/github-pr",
+      "normalized": "/api/git/github-pr",
       "native": false
     },
     {
@@ -460,6 +562,12 @@
     },
     {
       "method": "GET",
+      "path": "/api/hermes/update/active-work",
+      "normalized": "/api/hermes/update/active-work",
+      "native": false
+    },
+    {
+      "method": "GET",
       "path": "/api/hermes/update/check",
       "normalized": "/api/hermes/update/check",
       "native": true
@@ -487,6 +595,12 @@
       "path": "/api/learning/node",
       "normalized": "/api/learning/node",
       "native": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/linear/issue",
+      "normalized": "/api/linear/issue",
+      "native": false
     },
     {
       "method": "GET",
@@ -592,6 +706,12 @@
     },
     {
       "method": "GET",
+      "path": "/api/messaging/platforms/signature",
+      "normalized": "/api/messaging/platforms/signature",
+      "native": false
+    },
+    {
+      "method": "GET",
       "path": "/api/messaging/relay",
       "normalized": "/api/messaging/relay",
       "native": false
@@ -618,7 +738,7 @@
       "method": "GET",
       "path": "/api/model/auxiliary",
       "normalized": "/api/model/auxiliary",
-      "native": false
+      "native": true
     },
     {
       "method": "GET",
@@ -630,7 +750,7 @@
       "method": "GET",
       "path": "/api/model/moa",
       "normalized": "/api/model/moa",
-      "native": false
+      "native": true
     },
     {
       "method": "GET",
@@ -642,6 +762,12 @@
       "method": "GET",
       "path": "/api/model/recommended-default",
       "normalized": "/api/model/recommended-default",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/ops/backup/chunk",
+      "normalized": "/api/ops/backup/chunk",
       "native": false
     },
     {
@@ -660,6 +786,18 @@
       "method": "GET",
       "path": "/api/ops/hooks",
       "normalized": "/api/ops/hooks",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/ops/transfer/profiles",
+      "normalized": "/api/ops/transfer/profiles",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/ops/transfer/profiles/status",
+      "normalized": "/api/ops/transfer/profiles/status",
       "native": false
     },
     {
@@ -742,6 +880,12 @@
     },
     {
       "method": "GET",
+      "path": "/api/providers/oauth/{provider_id}/accounts",
+      "normalized": "/api/providers/oauth/{}/accounts",
+      "native": false
+    },
+    {
+      "method": "GET",
       "path": "/api/providers/oauth/{provider_id}/poll/{session_id}",
       "normalized": "/api/providers/oauth/{}/poll/{}",
       "native": false
@@ -798,6 +942,12 @@
       "method": "GET",
       "path": "/api/sessions/{session_id}/messages/around",
       "normalized": "/api/sessions/{}/messages/around",
+      "native": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{session_id}/messages/{message_id}",
+      "normalized": "/api/sessions/{}/messages/{}",
       "native": false
     },
     {
@@ -859,6 +1009,12 @@
       "path": "/api/skills/hub/sources",
       "normalized": "/api/skills/hub/sources",
       "native": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/skills/hub/updates",
+      "normalized": "/api/skills/hub/updates",
+      "native": false
     },
     {
       "method": "GET",
@@ -994,6 +1150,12 @@
     },
     {
       "method": "POST",
+      "path": "/api/audio/voice-live/release",
+      "normalized": "/api/audio/voice-live/release",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/audio/voice-live/session",
       "normalized": "/api/audio/voice-live/session",
       "native": false
@@ -1008,6 +1170,36 @@
       "method": "POST",
       "path": "/api/chat/image-upload",
       "normalized": "/api/chat/image-upload",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/chat/media-upload",
+      "normalized": "/api/chat/media-upload",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/cloud/agents/{agent_id}/connect",
+      "normalized": "/api/cloud/agents/{}/connect",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/cloud/agents/{agent_id}/start",
+      "normalized": "/api/cloud/agents/{}/start",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/cloud/agents/{agent_id}/token",
+      "normalized": "/api/cloud/agents/{}/token",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/cloud/machines/refresh",
+      "normalized": "/api/cloud/machines/refresh",
       "native": false
     },
     {
@@ -1033,6 +1225,12 @@
       "path": "/api/cron/jobs",
       "normalized": "/api/cron/jobs",
       "native": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/cron/jobs/paused/{draft_id}",
+      "normalized": "/api/cron/jobs/paused/{}",
+      "native": false
     },
     {
       "method": "POST",
@@ -1108,6 +1306,12 @@
     },
     {
       "method": "POST",
+      "path": "/api/desktop-plugins/adopt",
+      "normalized": "/api/desktop-plugins/adopt",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/desktop-plugins/reconcile",
       "normalized": "/api/desktop-plugins/reconcile",
       "native": false
@@ -1144,9 +1348,69 @@
     },
     {
       "method": "POST",
+      "path": "/api/fs/export-report",
+      "normalized": "/api/fs/export-report",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/fs/rename",
+      "normalized": "/api/fs/rename",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/fs/write-text",
       "normalized": "/api/fs/write-text",
       "native": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections",
+      "normalized": "/api/gateway-connections",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/last-used",
+      "normalized": "/api/gateway-connections/last-used",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/launch-mode",
+      "normalized": "/api/gateway-connections/launch-mode",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/{connection_id}/oauth/complete",
+      "normalized": "/api/gateway-connections/{}/oauth/complete",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/{connection_id}/oauth/start",
+      "normalized": "/api/gateway-connections/{}/oauth/start",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/{connection_id}/primary",
+      "normalized": "/api/gateway-connections/{}/primary",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/{connection_id}/ssh",
+      "normalized": "/api/gateway-connections/{}/ssh",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway-connections/{connection_id}/test",
+      "normalized": "/api/gateway-connections/{}/test",
+      "native": false
     },
     {
       "method": "POST",
@@ -1158,6 +1422,18 @@
       "method": "POST",
       "path": "/api/gateway/migrate",
       "normalized": "/api/gateway/migrate",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway/migrate/backends/apply",
+      "normalized": "/api/gateway/migrate/backends/apply",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/gateway/migrate/backends/restore",
+      "normalized": "/api/gateway/migrate/backends/restore",
       "native": false
     },
     {
@@ -1252,6 +1528,18 @@
     },
     {
       "method": "POST",
+      "path": "/api/hermes/update/cancel",
+      "normalized": "/api/hermes/update/cancel",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/hermes/update/channel",
+      "normalized": "/api/hermes/update/channel",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/local-models/activate",
       "normalized": "/api/local-models/activate",
       "native": true
@@ -1324,7 +1612,7 @@
     },
     {
       "method": "POST",
-      "path": "/api/mcp/servers/{name}/auth",
+      "path": "/api/mcp/servers/{name:path}/auth",
       "normalized": "/api/mcp/servers/{}/auth",
       "native": true
     },
@@ -1344,6 +1632,12 @@
       "method": "POST",
       "path": "/api/memory/reset",
       "normalized": "/api/memory/reset",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/messaging/catalog/{name}/install",
+      "normalized": "/api/messaging/catalog/{}/install",
       "native": false
     },
     {
@@ -1386,7 +1680,7 @@
       "method": "POST",
       "path": "/api/model/set",
       "normalized": "/api/model/set",
-      "native": false
+      "native": true
     },
     {
       "method": "POST",
@@ -1456,6 +1750,42 @@
     },
     {
       "method": "POST",
+      "path": "/api/ops/transfer/chunk",
+      "normalized": "/api/ops/transfer/chunk",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/ops/transfer/pack",
+      "normalized": "/api/ops/transfer/pack",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/ops/transfer/pack/discard",
+      "normalized": "/api/ops/transfer/pack/discard",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/ops/transfer/profiles",
+      "normalized": "/api/ops/transfer/profiles",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/ops/transfer/profiles/undo",
+      "normalized": "/api/ops/transfer/profiles/undo",
+      "native": false
+    },
+    {
+      "method": "POST",
+      "path": "/api/ops/transfer/restore",
+      "normalized": "/api/ops/transfer/restore",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/pairing/approve",
       "normalized": "/api/pairing/approve",
       "native": false
@@ -1507,6 +1837,12 @@
       "path": "/api/profiles/{name}/export",
       "normalized": "/api/profiles/{}/export",
       "native": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/profiles/{name}/export/download",
+      "normalized": "/api/profiles/{}/export/download",
+      "native": false
     },
     {
       "method": "POST",
@@ -1630,6 +1966,12 @@
     },
     {
       "method": "POST",
+      "path": "/api/webapp/experiments/evaluate",
+      "normalized": "/api/webapp/experiments/evaluate",
+      "native": false
+    },
+    {
+      "method": "POST",
       "path": "/api/webapp/socket-ticket",
       "normalized": "/api/webapp/socket-ticket",
       "native": false
@@ -1750,6 +2092,12 @@
     },
     {
       "method": "PUT",
+      "path": "/api/mcp/servers/{name}/tools",
+      "normalized": "/api/mcp/servers/{}/tools",
+      "native": false
+    },
+    {
+      "method": "PUT",
       "path": "/api/memory/provider",
       "normalized": "/api/memory/provider",
       "native": false
@@ -1770,7 +2118,7 @@
       "method": "PUT",
       "path": "/api/model/moa",
       "normalized": "/api/model/moa",
-      "native": false
+      "native": true
     },
     {
       "method": "PUT",
@@ -1859,6 +2207,10 @@
     {
       "path": "/api/dashboard/agent-plugins/{}/{}",
       "source": "src/settings_pages.cc"
+    },
+    {
+      "path": "/api/plugins/kanban",
+      "source": "src/main_window.cc"
     },
     {
       "path": "/api/ws",

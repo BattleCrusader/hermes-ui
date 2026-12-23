@@ -2,8 +2,6 @@
 
 #include "src/pages_view.h"
 
-#include "src/kanban_view.h"
-
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -12,6 +10,8 @@
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <utility>
+
+#include "src/kanban_view.h"
 
 namespace hermes::ui {
 
@@ -200,6 +200,7 @@ void PagesView::Rebuild() {
   context.get_action_status = on_get_action_status;
   context.list_terminal_backends = on_list_terminal_backends;
   context.list_connectors = on_list_connectors;
+  context.mark_inbox_read = on_mark_inbox_read;
   context.connect_connector = on_connect_connector;
   context.connector_operation_status = on_connector_operation_status;
   context.connector_rpc = on_connector_rpc;
@@ -285,6 +286,9 @@ QString PagesView::TitleFor(const QString& id) {
   }
   if (id == QStringLiteral("webhooks")) {
     return QStringLiteral("Webhooks");
+  }
+  if (id == QStringLiteral("inbox")) {
+    return QStringLiteral("Inbox");
   }
   if (id == QStringLiteral("cron")) {
     return QStringLiteral("Scheduled tasks");

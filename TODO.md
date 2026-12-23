@@ -3,18 +3,18 @@
 Source of truth: `~/.hermes/hermes-agent/apps/desktop` plus the gateway's
 `hermes_cli/web_routers`.
 
-Measured on 2026-11-10 (regenerate with `python3 scripts/gen_feature_inventory.py`):
+Measured on 2026-12-24 (regenerate with `python3 scripts/gen_feature_inventory.py`):
 
 | Desktop surface | Count | Where |
 |---|---:|---|
 | Production renderer | 460,644 LOC | `apps/desktop/src` |
-| App areas (`src/app/*`) | 27 | inventory §App areas |
-| Settings source files (non-test) | 115 | inventory §Settings |
-| Route strings (`APP_ROUTES` + session) | 12 + `/<session-id>` | `src/app/routes.ts` |
-| App views | 13 | `routes.ts` |
+| App areas (`src/app/*`) | 33 | inventory §App areas |
+| Settings source files (non-test) | 181 | inventory §Settings |
+| Route strings (`APP_ROUTES` + session) | 15 + `/<session-id>` | `src/app/routes.ts` |
+| App views | 16 | `routes.ts` |
 | Keybind actions | 24 (+ contributed) | `src/lib/keybinds/actions.ts` |
-| Gateway REST routes | 307 | `hermes_cli/web_routers/*.py` |
-| Gateway event methods | 26 | `hermes_cli/gateway_agent.py` |
+| Gateway REST routes | 365 | `hermes_cli/web_routers/*.py` |
+| Gateway event methods | 27 | `hermes_cli/gateway_agent.py` |
 
 `docs/desktop-feature-inventory.md` is the generated, file-by-file feature
 ledger (every settings file, route, keybind action, REST route and event
@@ -40,7 +40,59 @@ diff preview, push/AI message, PTY-backed embedded shell, prompt filtering, row
 jumps and generated-artifact versions), and a chat-header session search bar with context completion that owns Ctrl+F; project appearance/auto-project hide and model-visibility overlay, plus a transcript-derived generated-artifact browser in the right rail (HTML/SVG/code detection, versions, copy/save/browser/source) |
 | 6 | Platform surfaces | Agents/teams, messaging onboarding, webhooks, voice, browser/computer use, HUD/pets/starmap, multi-window, quick entry | **partial** — messaging inventory/toggles/test + Telegram and WhatsApp QR onboarding, Bots, Webhooks, event-driven agents panel with steer/stop/handoff, read-aloud TTS with output-device selection, gateway live microphone input, starmap, quick entry, computer-use diagnostics/grant, terminal-backend picker, desktop-pet overlay, a detachable chat window, and browser/CDP automation (`browser.manage` discovery plus a native CDP client for screenshots and coordinate input, with real-profile consent); GPT-Live/WebRTC voice sessions, floating HUD/wake indicator and the remaining multi-window panes still missing |
 | 7 | Remaining Settings subpages | Full appearance, 77 sections, special editors, searchable pickers, deep links | **partial** — theme/font scale + display appearance (density, width, timestamps, reasoning, fonts, translucency, animations, code scale), Model delegation provider/model catalog pickers, and the composer’s “Set as profile default” config write; marketplace themes and 68 subpages/pickers missing |
-| 8 | Parity audit | All routes, 307 REST paths, 26 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 146/307 paths seen, 161 gaps, 3 native-only); event and route rows still enforced by hand |
+| 8 | Parity audit | All routes, 365 REST paths, 27 events | **partial** — inventory + REST route audit generated (`parity/rest_routes.py`: 153/365 paths seen, 212 gaps, 4 native-only); event and route rows still enforced by hand |
+
+## Status update — 2026-12-24 (post-update port: Inbox, Usage, OAuth health)
+
+Regenerated `docs/desktop-feature-inventory.md` after the hermes update: routes
+12 → 15 (`/connections`, `/inbox`, `/design-system` are new), views 13 → 16,
+app areas 27 → 33, settings files 115 → 181, REST routes 307 → 365, events
+26 → 27 (`provider.auth.changed`). Three of those are now in the native UI.
+
+- [x] **Inbox** (`inbox.list` / `inbox.read`) — a new workspace page under a
+      sidebar nav row, marked with an unread count on the row. Finished
+      scheduled-job runs list newest-first with job name, relative age,
+      "still running"/"unread" state and a 160-char preview; each row opens the
+      run's chat and toggles the backend read watermark, which is re-read after
+      a write so the row, the page count and the sidebar badge move together.
+      A gateway without the method says so instead of showing an empty list.
+      The read is bounded (200 rows, the server's own `LIST_MAX`) and runs on
+      its own one-minute tick plus on connect, never on the 10 s session tick.
+      Live probe: `inbox profile=… items=0 unread=0` for every profile.
+- [x] **Usage** (Settings ▸ Usage) — `/api/analytics/usage` totals (cost,
+      tokens in/out, cache-read share, calls, reasoning), a painted tokens-per-day
+      bar chart, and per-model / auxiliary-task / tool / skill breakdowns. The
+      window is a route parameter, so 7 / 30 / 90 days are three page ids
+      (`usage7d` / `usage30d` / `usage90d`) fetched only when chosen, which also
+      fixed the page-source profile suffix: `?days=7` now takes `&profile=` as a
+      second parameter instead of a second `?`.
+- [x] **`provider.auth.changed`** — the new event feeds a stale-provider list
+      (`ProviderAuthHealth`) on the snapshot, a warning in the notice pipeline
+      and a **Refresh** action on the Providers page (`provider.auth.refresh`,
+      then a re-read of `provider.auth.status`). Hydrated on every connect, so a
+      grant that expired while the client was away still warns.
+- [x] **UX/UI pass (measured)**: `text_tertiary` was 3.13:1 on the light
+      sidebar and 3.37:1 on a dark surface — below WCAG AA — while carrying real
+      reading text; it is now 4.6:1 (light) and 4.9–5.5:1 (dark). The light
+      `success`/`warning` colours were drawn as text at 4.12:1 / 3.03:1 and are
+      now 5.1:1 / 5.1:1. The Inbox badge picks its ink by contrast against the
+      accent fill (light `accent_text` equals `accent`, i.e. invisible on a
+      pill), the unread marker is spelled out rather than drawn as a bullet, and
+      `Sidebar::SetSnapshot` now compares **and copies** `inbox_unread` — its
+      early-return equivalence test silently dropped any field it did not list.
+- [x] Fixed a flaky native test: `artifactsScrollSurvivesPageRebuild` asserted
+      the deferred scroll restore after a fixed `qWait(50)`; it now waits on the
+      value (`QTRY_*`), which failed 2 of 3 runs before.
+- Tests: `usagePageSummarisesPeriodsAndTotals`,
+      `inboxPageListsRunsAndWritesReadState`, `providersPageShowsStaleSignInHealth`,
+      `inboxNavRowShowsUnreadBadge` (pixel-counts the accent pill) and updated
+      `navRowsRouteToWorkspacePages` / `sidebarTargetsFire`. Full native suite
+      **10/10 passed**; clang-format and cpplint clean for the touched files.
+
+Not ported yet from the same update: `/connections` and `/design-system`
+routes, command center, Cloud machines (`/api/cloud/*`), profile
+transfer/backup (`/api/ops/transfer/*`), `config/issues`, `fs/stat|rename`,
+GitHub PR and Linear lookups, skills-hub updates, update channel/cancel.
 
 ## Status update — 2026-12-19 (movable chats, delegation pickers, default model, catalog cache)
 

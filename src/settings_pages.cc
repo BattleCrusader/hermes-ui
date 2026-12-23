@@ -2,10 +2,9 @@
 
 #include "src/settings_pages.h"
 
-#include "src/client_identity.h"
-
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDate>
 #include <QDateTime>
 #include <QDebug>
 #include <QDesktopServices>
@@ -52,6 +51,7 @@
 #include <vector>
 
 #include "src/appearance_prefs.h"
+#include "src/client_identity.h"
 #include "src/markdown_preview_style.h"
 #include "src/notification_prefs.h"
 #include "src/qr_code.h"
@@ -700,6 +700,64 @@ QWidget* ProvidersPage(const PageContext& context, QWidget* parent) {
   layout->addWidget(Description(
       page, QStringLiteral("%1 providers · /api/model/options + /api/env")
                 .arg(providers.size())));
+
+  // Sign-in health comes from the gateway's own OAuth probe
+  // (`provider.auth.status`), not from a client-side guess: a stale refresh
+  // token still authenticates nothing, and only the host can tell.
+  if (context.snapshot != nullptr &&
+      !context.snapshot->provider_auth_health.empty()) {
+    for (const ProviderAuthHealth& health :
+         context.snapshot->provider_auth_health) {
+      const bool unreachable =
+          health.reason == QStringLiteral("probe_unreachable");
+      QString detail = health.detail;
+      if (detail.isEmpty()) {
+        detail = unreachable
+                     ? QStringLiteral(
+                           "The provider could not be reached to verify this "
+                           "sign-in.")
+                     : QStringLiteral("The saved sign-in no longer works.");
+      }
+      if (!health.cli_command.isEmpty()) {
+        detail += QStringLiteral(" · %1").arg(health.cli_command);
+      }
+      Row row =
+          AddRow(page, layout,
+                 QStringLiteral("%1 · %2").arg(
+                     health.label,
+                     unreachable ? QStringLiteral("verification unavailable")
+                                 : QStringLiteral("sign-in expired")),
+                 detail);
+      row.widget->setObjectName(QStringLiteral("providerAuthRow_") +
+                                health.provider);
+      auto* refresh = Button(row.widget, QStringLiteral("Refresh"));
+      refresh->setObjectName(QStringLiteral("providerAuthRefresh_") +
+                             health.provider);
+      const auto refresh_auth = context.refresh_provider_auth;
+      const auto refetch = context.refresh;
+      const QString provider = health.provider;
+      refresh->setEnabled(static_cast<bool>(refresh_auth));
+      QObject::connect(
+          refresh, &QPushButton::clicked, refresh,
+          [refresh, refresh_auth, refetch, provider]() {
+            if (!refresh_auth) {
+              return;
+            }
+            refresh->setEnabled(false);
+            refresh->setText(QStringLiteral("Refreshing…"));
+            refresh_auth(provider, [refresh, refetch](const QJsonObject&,
+                                                      const QString& error) {
+              refresh->setText(QStringLiteral("Refresh"));
+              refresh->setEnabled(true);
+              if (refetch) {
+                refetch(QStringLiteral("providers"));
+              }
+              Q_UNUSED(error);
+            });
+          });
+      row.layout->addWidget(refresh);
+    }
+  }
 
   for (const QJsonValue& value : providers) {
     const QJsonObject provider = value.toObject();
@@ -1414,8 +1472,8 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
   // the gateway returns the whole hub/catalog payload in one read.
   std::shared_ptr<PluginsPageState> state_owner;
   if (context.plugins_state != nullptr) {
-    state_owner = std::shared_ptr<PluginsPageState>(
-        context.plugins_state, [](PluginsPageState*) {});
+    state_owner = std::shared_ptr<PluginsPageState>(context.plugins_state,
+                                                    [](PluginsPageState*) {});
   } else {
     state_owner = std::make_shared<PluginsPageState>();
   }
@@ -1452,7 +1510,8 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
   auto* installed_next = Button(installed_pager, QStringLiteral("Next"));
   installed_next->setObjectName(QStringLiteral("pluginsInstalledNext"));
   auto* installed_page_size = new QComboBox(installed_pager);
-  installed_page_size->setObjectName(QStringLiteral("pluginsInstalledPageSize"));
+  installed_page_size->setObjectName(
+      QStringLiteral("pluginsInstalledPageSize"));
   for (const int size : kPluginPageSizes) {
     installed_page_size->addItem(QString::number(size), size);
   }
@@ -1462,8 +1521,8 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
   installed_pager_layout->addWidget(installed_page_label);
   installed_pager_layout->addWidget(installed_next);
   installed_pager_layout->addStretch(1);
-  installed_pager_layout->addWidget(Description(installed_pager,
-                                                QStringLiteral("Rows")));
+  installed_pager_layout->addWidget(
+      Description(installed_pager, QStringLiteral("Rows")));
   installed_pager_layout->addWidget(installed_page_size);
   layout->addWidget(installed_pager);
 
@@ -1733,12 +1792,11 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
       }
     }
     const int total = filtered.size();
-    const int page_size = NormalizePluginPageSize(
-        page_state->installed_page_size);
+    const int page_size =
+        NormalizePluginPageSize(page_state->installed_page_size);
     page_state->installed_page_size = page_size;
     const int pages = std::max(1, (total + page_size - 1) / page_size);
-    const int page =
-        std::clamp(page_state->installed_page, 0, pages - 1);
+    const int page = std::clamp(page_state->installed_page, 0, pages - 1);
     page_state->installed_page = page;
     const int first = total == 0 ? 0 : page * page_size;
     const int last = std::min(total, first + page_size);
@@ -1749,21 +1807,17 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
     if (total == 0) {
       installed_summary->setText(
           query.isEmpty()
-              ? QStringLiteral(
-                    "No installed plugins reported by this gateway.")
-              : QStringLiteral("No installed plugins match “%1”.")
-                    .arg(query));
+              ? QStringLiteral("No installed plugins reported by this gateway.")
+              : QStringLiteral("No installed plugins match “%1”.").arg(query));
     } else {
-      QString summary =
-          QStringLiteral("Showing %1–%2 of %3 installed %4")
-              .arg(first + 1)
-              .arg(last)
-              .arg(total)
-              .arg(total == 1 ? QStringLiteral("plugin")
-                              : QStringLiteral("plugins"));
+      QString summary = QStringLiteral("Showing %1–%2 of %3 installed %4")
+                            .arg(first + 1)
+                            .arg(last)
+                            .arg(total)
+                            .arg(total == 1 ? QStringLiteral("plugin")
+                                            : QStringLiteral("plugins"));
       if (!query.isEmpty()) {
-        summary +=
-            QStringLiteral(" matching “%1”").arg(query);
+        summary += QStringLiteral(" matching “%1”").arg(query);
       }
       installed_summary->setText(summary + QStringLiteral("."));
     }
@@ -1772,8 +1826,8 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
     installed_next->setEnabled(page + 1 < pages);
   };
 
-  QObject::connect(installed_search, &QLineEdit::textChanged,
-                   installed_search, [=](const QString& text) {
+  QObject::connect(installed_search, &QLineEdit::textChanged, installed_search,
+                   [=](const QString& text) {
                      page_state->installed_query = text;
                      page_state->installed_page = 0;
                      render_installed();
@@ -1790,15 +1844,14 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
                      ++page_state->installed_page;
                      render_installed();
                    });
-  QObject::connect(
-      installed_page_size,
-      QOverload<int>::of(&QComboBox::currentIndexChanged),
-      installed_page_size, [=](int) {
-        page_state->installed_page_size =
-            installed_page_size->currentData().toInt();
-        page_state->installed_page = 0;
-        render_installed();
-      });
+  QObject::connect(installed_page_size,
+                   QOverload<int>::of(&QComboBox::currentIndexChanged),
+                   installed_page_size, [=](int) {
+                     page_state->installed_page_size =
+                         installed_page_size->currentData().toInt();
+                     page_state->installed_page = 0;
+                     render_installed();
+                   });
   render_installed();
 
   const PageState* catalog_state =
@@ -1933,13 +1986,12 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
               ? QStringLiteral("The plugin catalog is empty.")
               : QStringLiteral("No catalog plugins match “%1”.").arg(query));
     } else {
-      QString summary =
-          QStringLiteral("Showing %1–%2 of %3 catalog %4")
-              .arg(first + 1)
-              .arg(last)
-              .arg(total)
-              .arg(total == 1 ? QStringLiteral("plugin")
-                              : QStringLiteral("plugins"));
+      QString summary = QStringLiteral("Showing %1–%2 of %3 catalog %4")
+                            .arg(first + 1)
+                            .arg(last)
+                            .arg(total)
+                            .arg(total == 1 ? QStringLiteral("plugin")
+                                            : QStringLiteral("plugins"));
       if (!query.isEmpty()) {
         summary += QStringLiteral(" matching “%1”").arg(query);
       }
@@ -1950,8 +2002,7 @@ QWidget* PluginsPage(const PageContext& context, QWidget* parent) {
     catalog_next->setEnabled(page + 1 < pages);
   };
 
-  const bool catalog_loaded =
-      catalog_state != nullptr && catalog_state->loaded;
+  const bool catalog_loaded = catalog_state != nullptr && catalog_state->loaded;
   const bool catalog_loading =
       catalog_state != nullptr && catalog_state->loading;
   QObject::connect(catalog_search, &QLineEdit::textChanged, catalog_search,
@@ -2454,8 +2505,7 @@ QWidget* AboutPage(const PageContext& context, QWidget* parent) {
          QStringLiteral("hermes-ui (Qt 6)"));
   // Which build this is. The same string goes to the gateway as the session's
   // `client`, so a chat can be traced back to the binary that made it.
-  AddRow(page, layout, QStringLiteral("Client version"),
-         ClientVersionLabel());
+  AddRow(page, layout, QStringLiteral("Client version"), ClientVersionLabel());
   AddRow(
       page, layout, QStringLiteral("Gateway"),
       context.snapshot == nullptr || context.snapshot->gateway_version.isEmpty()
@@ -7967,6 +8017,442 @@ QWidget* WebhooksPage(const PageContext& context, QWidget* parent) {
   return page;
 }
 
+// ── Usage ────────────────────────────────────────────────────────────────
+// Token and cost analytics (`GET /api/analytics/usage?days=N`). The desktop
+// calls this the Usage page in Settings; the numbers come from the same
+// accounting the gateway bills against, so a chat started elsewhere in this
+// profile is included.
+
+QString ShortCount(qint64 value) {
+  if (value <= 0) {
+    return QStringLiteral("0");
+  }
+  if (value < 1000) {
+    return QString::number(value);
+  }
+  if (value < 1000000) {
+    return QStringLiteral("%1k").arg(QString::number(value / 1000.0, 'f', 1));
+  }
+  if (value < 1000000000) {
+    return QStringLiteral("%1M").arg(
+        QString::number(value / 1000000.0, 'f', 1));
+  }
+  return QStringLiteral("%1B").arg(
+      QString::number(value / 1000000000.0, 'f', 1));
+}
+
+QString Money(double value) {
+  if (value <= 0) {
+    return QStringLiteral("$0.00");
+  }
+  return QStringLiteral("$%1").arg(
+      QString::number(value, 'f', value < 1.0 ? 4 : 2));
+}
+
+// One bar per day, scaled to the window's peak. Painting this rather than
+// twenty labels keeps the shape of the period readable at a glance: the
+// question a usage page answers is "when did this cost me".
+class UsageChart : public QWidget {
+ public:
+  UsageChart(Theme theme, QJsonArray daily, QWidget* parent)
+      : QWidget(parent), theme_(std::move(theme)), daily_(std::move(daily)) {
+    setObjectName(QStringLiteral("usageChart"));
+    setMinimumHeight(120);
+    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* event) override {
+    Q_UNUSED(event);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const int count = daily_.size();
+    if (count <= 0) {
+      return;
+    }
+    qint64 peak = 0;
+    for (const QJsonValue& value : daily_) {
+      peak = std::max(peak, DayTokens(value.toObject()));
+    }
+    if (peak <= 0) {
+      peak = 1;
+    }
+    const QRectF area = rect().adjusted(0, 4, 0, -4);
+    const double step = area.width() / count;
+    const double bar_width = std::max(1.0, step - (count > 30 ? 1.0 : 3.0));
+    for (int i = 0; i < count; ++i) {
+      const qint64 tokens = DayTokens(daily_.at(i).toObject());
+      if (tokens <= 0) {
+        continue;
+      }
+      const double height =
+          std::max(2.0, area.height() * (static_cast<double>(tokens) / peak));
+      QRectF bar(area.left() + i * step + (step - bar_width) / 2.0,
+                 area.bottom() - height, bar_width, height);
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(theme_.accent);
+      painter.drawRoundedRect(bar, 2, 2);
+    }
+  }
+
+ public:
+  // The chart and the page caption share one definition of "day tokens".
+  static qint64 DayTokens(const QJsonObject& day) {
+    return static_cast<qint64>(
+               day.value(QStringLiteral("input_tokens")).toDouble()) +
+           static_cast<qint64>(
+               day.value(QStringLiteral("output_tokens")).toDouble()) +
+           static_cast<qint64>(
+               day.value(QStringLiteral("cache_read_tokens")).toDouble());
+  }
+
+ private:
+  Theme theme_;
+  QJsonArray daily_;
+};
+
+QWidget* UsagePage(const QString& page_id, const PageContext& context,
+                   QWidget* parent) {
+  auto* page = new QWidget(parent);
+  page->setObjectName(QStringLiteral("settingsPage:usage"));
+  auto* layout = PageLayout(page);
+
+  int days = 30;
+  if (page_id == QStringLiteral("usage7d")) {
+    days = 7;
+  } else if (page_id == QStringLiteral("usage90d")) {
+    days = 90;
+  }
+  const QString active = QStringLiteral("usage%1d").arg(days);
+
+  // The window is a route parameter, so the choice is a subpage of Usage
+  // rather than a filter over one answer.
+  auto* chip_row = new QWidget(page);
+  auto* chips = new QHBoxLayout(chip_row);
+  chips->setContentsMargins(0, 0, 0, 0);
+  chips->setSpacing(6);
+  for (const int option : {7, 30, 90}) {
+    const QString id = QStringLiteral("usage%1d").arg(option);
+    auto* chip = new QPushButton(
+        option == 7 ? QStringLiteral("7 days")
+                    : (option == 30 ? QStringLiteral("30 days")
+                                    : QStringLiteral("90 days")),
+        chip_row);
+    chip->setObjectName(QStringLiteral("usagePeriod_") + id);
+    chip->setProperty("subpageChip", true);
+    chip->setCheckable(true);
+    chip->setChecked(id == active);
+    const auto select = context.select_subpage;
+    QObject::connect(chip, &QPushButton::clicked, chip, [select, id]() {
+      if (select) {
+        select(QStringLiteral("usage"), id);
+      }
+    });
+    chips->addWidget(chip);
+  }
+  chips->addStretch(1);
+  layout->addWidget(chip_row);
+
+  const PageState* state = PageStateFor(context, page_id);
+  if (state == nullptr || (!state->loaded && state->loading)) {
+    layout->addWidget(
+        Description(page, QStringLiteral("Loading usage from the gateway…")));
+    return page;
+  }
+  if (state != nullptr && !state->error.isEmpty()) {
+    layout->addWidget(Description(
+        page, QStringLiteral("Could not read usage: %1").arg(state->error)));
+    return page;
+  }
+  const QJsonObject data = state == nullptr ? QJsonObject() : state->data;
+  const QJsonObject totals = ObjectField(data, "totals");
+  const QJsonArray daily = data.value(QStringLiteral("daily")).toArray();
+  const QJsonArray by_model = data.value(QStringLiteral("by_model")).toArray();
+  const QJsonArray by_task = data.value(QStringLiteral("by_task")).toArray();
+  const QJsonArray tools = data.value(QStringLiteral("tools")).toArray();
+  const QJsonObject skills = data.value(QStringLiteral("skills")).toObject();
+
+  const qint64 input = static_cast<qint64>(
+      totals.value(QStringLiteral("total_input")).toDouble());
+  const qint64 output = static_cast<qint64>(
+      totals.value(QStringLiteral("total_output")).toDouble());
+  const qint64 cache = static_cast<qint64>(
+      totals.value(QStringLiteral("total_cache_read")).toDouble());
+  const qint64 reasoning = static_cast<qint64>(
+      totals.value(QStringLiteral("total_reasoning")).toDouble());
+  const double cost =
+      totals.value(QStringLiteral("total_estimated_cost")).toDouble();
+
+  AddLocalHeading(page, layout, QStringLiteral("Last %1 days").arg(days));
+  AddRow(page, layout, QStringLiteral("Estimated cost"),
+         QStringLiteral("%1 · %2 sessions")
+             .arg(Money(cost))
+             .arg(totals.value(QStringLiteral("total_sessions")).toInt()));
+  AddRow(page, layout, QStringLiteral("Tokens in / out"),
+         QStringLiteral("%1 in · %2 out")
+             .arg(ShortCount(input), ShortCount(output)));
+  AddRow(
+      page, layout, QStringLiteral("Cache reads"),
+      QStringLiteral("%1 (%2 of reads were served from cache)")
+          .arg(ShortCount(cache))
+          .arg(input + cache > 0 ? QStringLiteral("%1%").arg(QString::number(
+                                       100.0 * static_cast<double>(cache) /
+                                           static_cast<double>(input + cache),
+                                       'f', 0))
+                                 : QStringLiteral("0%")));
+  AddRow(page, layout, QStringLiteral("API calls"),
+         QStringLiteral("%1 calls · %2 reasoning tokens")
+             .arg(totals.value(QStringLiteral("total_api_calls")).toInt())
+             .arg(ShortCount(reasoning)));
+
+  if (!daily.isEmpty()) {
+    layout->addWidget(new UsageChart(context.theme, daily, page));
+    const QJsonObject last = daily.last().toObject();
+    const QString day =
+        QDate::fromString(last.value(QStringLiteral("day")).toString(),
+                          QStringLiteral("yyyy-MM-dd"))
+            .toString(QStringLiteral("d MMM"));
+    layout->addWidget(Description(
+        page, QStringLiteral("Tokens per day · %1 days · today (%2): %3")
+                  .arg(daily.size())
+                  .arg(day, ShortCount(UsageChart::DayTokens(last)))));
+  }
+
+  AddLocalHeading(page, layout, QStringLiteral("By model"));
+  if (by_model.isEmpty()) {
+    layout->addWidget(
+        Description(page, QStringLiteral("No model usage in this window.")));
+  }
+  for (const QJsonValue& value : by_model) {
+    const QJsonObject model = value.toObject();
+    const qint64 in_tokens = static_cast<qint64>(
+        model.value(QStringLiteral("input_tokens")).toDouble());
+    const qint64 out_tokens = static_cast<qint64>(
+        model.value(QStringLiteral("output_tokens")).toDouble());
+    const int calls = model.value(QStringLiteral("api_calls")).toInt();
+    const int sessions = model.value(QStringLiteral("sessions")).toInt();
+    Row row = AddRow(
+        page, layout, model.value(QStringLiteral("model")).toString(),
+        QStringLiteral("%1 in · %2 out · %3 calls · %4 chats · %5")
+            .arg(ShortCount(in_tokens), ShortCount(out_tokens))
+            .arg(calls)
+            .arg(sessions)
+            .arg(Money(
+                model.value(QStringLiteral("estimated_cost")).toDouble())));
+    row.widget->setObjectName(QStringLiteral("usageModelRow"));
+  }
+
+  AddLocalHeading(page, layout, QStringLiteral("Auxiliary tasks"));
+  if (by_task.isEmpty()) {
+    layout->addWidget(Description(
+        page,
+        QStringLiteral(
+            "No background model work (titles, approvals, compression).")));
+  }
+  for (const QJsonValue& value : by_task) {
+    const QJsonObject task = value.toObject();
+    const QString raw = task.value(QStringLiteral("task")).toString();
+    // The gateway names aux tasks `title_generation`; show the words, not the
+    // key, as the desktop does.
+    QString label = raw;
+    label.replace(QLatin1Char('_'), QLatin1Char(' '));
+    if (!label.isEmpty()) {
+      label[0] = label.at(0).toUpper();
+    }
+    AddRow(
+        page, layout, label,
+        QStringLiteral("%1 in · %2 out · %3 calls · %4")
+            .arg(ShortCount(static_cast<qint64>(
+                     task.value(QStringLiteral("input_tokens")).toDouble())),
+                 ShortCount(static_cast<qint64>(
+                     task.value(QStringLiteral("output_tokens")).toDouble())))
+            .arg(task.value(QStringLiteral("api_calls")).toInt())
+            .arg(Money(
+                task.value(QStringLiteral("estimated_cost")).toDouble())));
+  }
+
+  if (!tools.isEmpty()) {
+    AddLocalHeading(page, layout, QStringLiteral("Tool calls"));
+    for (int i = 0; i < tools.size() && i < 10; ++i) {
+      const QJsonObject tool = tools.at(i).toObject();
+      AddRow(page, layout, tool.value(QStringLiteral("tool")).toString(),
+             QStringLiteral("%1 calls · %2%")
+                 .arg(tool.value(QStringLiteral("count")).toInt())
+                 .arg(QString::number(
+                     tool.value(QStringLiteral("percentage")).toDouble(), 'f',
+                     1)));
+    }
+  }
+
+  const QJsonObject skill_summary =
+      skills.value(QStringLiteral("summary")).toObject();
+  if (!skill_summary.isEmpty()) {
+    AddLocalHeading(page, layout, QStringLiteral("Skills"));
+    AddRow(page, layout, QStringLiteral("Skill uses"),
+           QStringLiteral("%1 loads · %2 edits · %3 distinct skills")
+               .arg(skill_summary.value(QStringLiteral("total_skill_loads"))
+                        .toInt())
+               .arg(skill_summary.value(QStringLiteral("total_skill_edits"))
+                        .toInt())
+               .arg(skill_summary.value(QStringLiteral("distinct_skills_used"))
+                        .toInt()));
+    const QJsonArray top = skills.value(QStringLiteral("top_skills")).toArray();
+    for (int i = 0; i < top.size() && i < 5; ++i) {
+      const QJsonObject skill = top.at(i).toObject();
+      AddRow(page, layout, skill.value(QStringLiteral("skill")).toString(),
+             QStringLiteral("%1 uses").arg(
+                 skill.value(QStringLiteral("total_count")).toInt()));
+    }
+  }
+  return page;
+}
+
+// ── Inbox ────────────────────────────────────────────────────────────────
+// Finished scheduled-job (cron) runs, newest first, with the backend's own
+// read watermark (`inbox.list` / `inbox.read`). Read state lives on the session
+// row, so clearing an item here clears it on every other surface too.
+
+QString InboxAgeText(double delivered_at) {
+  if (delivered_at <= 0) {
+    return QString();
+  }
+  const qint64 seconds =
+      std::max<qint64>(0, QDateTime::currentSecsSinceEpoch() -
+                              static_cast<qint64>(delivered_at));
+  if (seconds < 60) {
+    return QStringLiteral("just now");
+  }
+  if (seconds < 3600) {
+    return QStringLiteral("%1m ago").arg(seconds / 60);
+  }
+  if (seconds < 86400) {
+    return QStringLiteral("%1h ago").arg(seconds / 3600);
+  }
+  return QStringLiteral("%1d ago").arg(seconds / 86400);
+}
+
+QWidget* InboxPage(const PageContext& context, QWidget* parent) {
+  auto* page = new QWidget(parent);
+  page->setObjectName(QStringLiteral("settingsPage:inbox"));
+  auto* layout = PageLayout(page);
+  AddHeading(page, layout, context, QStringLiteral("inbox"),
+             QStringLiteral("Inbox"));
+
+  const PageState* state = PageStateFor(context, QStringLiteral("inbox"));
+  if (state == nullptr || (!state->loaded && state->loading)) {
+    layout->addWidget(
+        Description(page, QStringLiteral("Loading inbox from the gateway…")));
+    return page;
+  }
+  if (!state->error.isEmpty()) {
+    const bool unsupported =
+        state->error.contains(QStringLiteral("unknown_method")) ||
+        state->error.contains(QStringLiteral("-32601"));
+    layout->addWidget(Description(
+        page, unsupported
+                  ? QStringLiteral(
+                        "This gateway does not have an inbox yet. Scheduled "
+                        "results appear here once it does.")
+                  : QStringLiteral("Could not read the inbox: %1")
+                        .arg(state->error)));
+    return page;
+  }
+
+  const QJsonArray items = state->data.value(QStringLiteral("items")).toArray();
+  const int unread = state->data.value(QStringLiteral("unread_count")).toInt();
+  layout->addWidget(Description(
+      page, items.isEmpty()
+                ? QStringLiteral("Results from scheduled jobs land here.")
+                : QStringLiteral("%1 result%2 · %3 unread")
+                      .arg(items.size())
+                      .arg(items.size() == 1 ? QString() : QStringLiteral("s"))
+                      .arg(unread)));
+
+  if (items.isEmpty()) {
+    layout->addWidget(Description(
+        page, QStringLiteral("No scheduled job has finished yet. Create one "
+                             "under Scheduled tasks.")));
+    return page;
+  }
+
+  const auto open_run = context.open_session;
+  const auto mark_read = context.mark_inbox_read;
+  for (const QJsonValue& value : items) {
+    const QJsonObject item = value.toObject();
+    const QString session_id =
+        item.value(QStringLiteral("session_id")).toString();
+    QString job = item.value(QStringLiteral("job_name")).toString().trimmed();
+    if (job.isEmpty()) {
+      job = QStringLiteral("Scheduled job");
+    }
+    QString preview =
+        item.value(QStringLiteral("preview")).toString().trimmed();
+    preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    if (preview.size() > 160) {
+      preview = preview.left(159) + QStringLiteral("…");
+    }
+    const QString age =
+        InboxAgeText(item.value(QStringLiteral("delivered_at")).toDouble());
+    const bool is_unread = item.value(QStringLiteral("unread")).toBool();
+    const bool running = item.value(QStringLiteral("running")).toBool();
+
+    QStringList meta;
+    if (is_unread) {
+      // "Unread" leads the meta line rather than a bullet glyph on the title:
+      // the rest of the app spells states out, and a bare bullet reads as a
+      // list marker.
+      meta.append(QStringLiteral("unread"));
+    }
+    if (!age.isEmpty()) {
+      meta.append(age);
+    }
+    if (running) {
+      meta.append(QStringLiteral("still running"));
+    }
+    Row row = AddRow(page, layout, job,
+                     preview.isEmpty()
+                         ? meta.join(QStringLiteral(" · "))
+                         : QStringLiteral("%1 · %2").arg(
+                               meta.join(QStringLiteral(" · ")), preview));
+    row.widget->setObjectName(QStringLiteral("inboxRow_") + session_id);
+
+    auto* open = Button(row.widget, QStringLiteral("Open"));
+    open->setObjectName(QStringLiteral("inboxOpen_") + session_id);
+    open->setEnabled(static_cast<bool>(open_run) && !session_id.isEmpty());
+    QObject::connect(open, &QPushButton::clicked, open,
+                     [open_run, session_id]() {
+                       if (open_run && !session_id.isEmpty()) {
+                         open_run(session_id);
+                       }
+                     });
+    row.layout->addWidget(open);
+
+    auto* toggle =
+        Button(row.widget, is_unread ? QStringLiteral("Mark read")
+                                     : QStringLiteral("Mark unread"));
+    toggle->setObjectName(QStringLiteral("inboxRead_") + session_id);
+    toggle->setEnabled(static_cast<bool>(mark_read) && !session_id.isEmpty());
+    const bool next_read = is_unread;
+    QObject::connect(
+        toggle, &QPushButton::clicked, toggle,
+        [toggle, mark_read, session_id, next_read]() {
+          if (!mark_read) {
+            return;
+          }
+          toggle->setEnabled(false);
+          mark_read(session_id, next_read,
+                    [toggle](const QJsonObject&, const QString& error) {
+                      toggle->setEnabled(true);
+                      if (!error.isEmpty()) {
+                        toggle->setText(QStringLiteral("Could not update"));
+                      }
+                    });
+        });
+    row.layout->addWidget(toggle);
+  }
+  return page;
+}
+
 QWidget* ArtifactsPage(const PageContext& context, QWidget* parent) {
   auto* page = new QWidget(parent);
   page->setObjectName(QStringLiteral("settingsPage:artifacts"));
@@ -8847,7 +9333,8 @@ bool IsDataPage(const QString& id) {
       "providers",  "keys",     "vault",     "gateway",  "plugins",
       "billing",    "sessions", "about",     "cron",     "capabilities",
       "messaging",  "profiles", "artifacts", "webhooks", "localmodels",
-      "delegation", "agents",   "starmap"};
+      "delegation", "agents",   "starmap",   "usage",    "usage7d",
+      "usage30d",   "usage90d", "inbox"};
   for (const char* page : kPages) {
     if (id == QLatin1String(page)) {
       return true;
@@ -8929,6 +9416,15 @@ QWidget* BuildDataPage(const QString& id, const PageContext& context,
   }
   if (id == QStringLiteral("starmap")) {
     return StarmapPage(context, parent);
+  }
+  if (id == QStringLiteral("inbox")) {
+    return InboxPage(context, parent);
+  }
+  if (id == QStringLiteral("usage") || id == QStringLiteral("usage7d") ||
+      id == QStringLiteral("usage30d") || id == QStringLiteral("usage90d")) {
+    return UsagePage(
+        id == QStringLiteral("usage") ? QStringLiteral("usage30d") : id,
+        context, parent);
   }
   return nullptr;
 }

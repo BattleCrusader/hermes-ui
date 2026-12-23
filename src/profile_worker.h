@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
 
 #include "src/gateway_endpoint.h"
 #include "src/model.h"
@@ -75,9 +76,8 @@ class ProfileWorker : public QObject {
   // Record a `prompt.background` / `prompt.btw` receipt so side-task output
   // remains visible even after the user switches chats. Completion events
   // upsert the same row by task id.
-  void TrackBackgroundPrompt(const QString& task_id,
-                             const QString& session_id, const QString& verb,
-                             const QString& text);
+  void TrackBackgroundPrompt(const QString& task_id, const QString& session_id,
+                             const QString& verb, const QString& text);
   // Image/PDF/files are queued on the gateway (image.attach / pdf.attach /
   // file.attach) before the prompt is submitted, so the model receives real
   // image tickets instead of only paths in the text.
@@ -166,6 +166,20 @@ class ProfileWorker : public QObject {
   void ForgetPendingAdmission(const QString& admission_id);
   void Note(const QString& text);
   void FetchSlashCatalog();
+  // `provider.auth.status`: the gateway's own view of every OAuth provider's
+  // sign-in health. Read on connect and after a Refresh so the Providers page
+  // shows the authority's state, not a client-side guess.
+  void FetchProviderAuthStatus();
+  // Applies one `provider.auth.status` answer: keeps the stale providers, and
+  // rebuilds their warnings from the answer rather than patching per provider.
+  void OnProviderAuthStatus(const QJsonObject& result, const QString& error);
+  // `inbox.list` — finished scheduled-job runs, newest first, with the
+  // backend's read watermark. Read on connect, on a slow tick and whenever the
+  // Inbox page asks, so the sidebar badge and the page agree with the gateway.
+  void FetchInbox();
+  // Applies one `inbox.list` answer: the page data plus the unread count the
+  // sidebar badge shows.
+  void OnInboxStatus(const QJsonObject& result, const QString& error);
   // Remote skill-hub operations run on this worker thread and report through
   // HubRequestFinished, so a slow network search never freezes the shell.
   void FetchSkillHubSources(quint64 token);
@@ -381,6 +395,14 @@ class ProfileWorker : public QObject {
   QString pending_create_project_id_;
   QString pending_create_cwd_;
   int pending_catalog_id_ = -1;
+  // The in-flight `provider.auth.status`; its answer is the authority on which
+  // OAuth providers are sign-in expired.
+  int pending_provider_auth_id_ = -1;
+  // The in-flight `inbox.list`, and when the slow inbox tick is next due (the
+  // list is a DB read, so it does not belong on the 10 s session tick).
+  int pending_inbox_id_ = -1;
+  qint64 inbox_refresh_due_ms_ = 0;
+  bool inbox_unsupported_ = false;
   // The session id the in-flight catalog request carried, so a `not_found`
   // answer can name it and the retry can drop it.
   QString pending_catalog_session_;

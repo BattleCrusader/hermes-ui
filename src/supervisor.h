@@ -78,6 +78,8 @@ class Supervisor {
   void RefreshModelOptions(int index);
   void SetReasoning(int index, const QString& effort);
   void FetchSettings(int index);
+  // Re-read the gateway's OAuth sign-in health (provider.auth.status).
+  void FetchProviderAuthStatus(int index);
   void SaveConfig(int index, const QJsonObject& patch);
   void FetchPage(int index, const QString& page);
   void PageAction(int index, const QString& page, const QString& method,
@@ -95,9 +97,9 @@ class Supervisor {
   void ExecuteSlash(int index, const QString& command);
   // A `/undo`/prefill dispatch targets the composer, not the transcript. The
   // shell installs this and applies it only when the source is still active.
-  using SlashPrefillHandler = std::function<void(
-      const QString& profile, const QString& session_id, const QString& text,
-      const QString& notice)>;
+  using SlashPrefillHandler =
+      std::function<void(const QString& profile, const QString& session_id,
+                         const QString& text, const QString& notice)>;
   void SetSlashPrefillHandler(SlashPrefillHandler handler);
   // `done` reports whether session.steer was accepted (or safely sent as a
   // new prompt when no turn was running). It runs on the UI thread.
@@ -206,7 +208,7 @@ class Supervisor {
   // Fenced `session.mutate operation=branch`: the worker reads the live
   // revision/generation from the mutation snapshot, then sends the mutate.
   void BranchSession(int index, const QString& session_id,
-                      qint64 through_message_id, RpcCallback done);
+                     qint64 through_message_id, RpcCallback done);
   bool GetSkillContent(const QString& name, QString* content, QString* path,
                        QString* error);
   bool ListOfficialSkills(QJsonArray* skills, QString* error);
