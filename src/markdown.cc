@@ -256,6 +256,49 @@ QString AlignmentFor(const QString& cell) {
   return QStringLiteral("left");
 }
 
+// GFM's autolink literal: a bare URL becomes a link only when it carries a
+// scheme or a www. prefix, so a file name in prose ("main.cc") stays text while
+// "https://example.com" and "www.example.com" are clickable the way the desktop
+// client renders them. Returns the index just past the URL, or `start` when the
+// text there is not one; trailing sentence punctuation stays outside.
+int BareUrlEnd(const QString& text, int start) {
+  const QString head = text.mid(start, 8).toLower();
+  const bool has_scheme = head.startsWith(QStringLiteral("http://")) ||
+                          head.startsWith(QStringLiteral("https://"));
+  if (!has_scheme && !head.startsWith(QStringLiteral("www."))) {
+    return start;
+  }
+  if (start > 0) {
+    const QChar previous = text.at(start - 1);
+    if (previous.isLetterOrNumber() || previous == QLatin1Char('_') ||
+        previous == QLatin1Char('/') || previous == QLatin1Char('.') ||
+        previous == QLatin1Char('@') || previous == QLatin1Char('-')) {
+      return start;
+    }
+  }
+  int end = start;
+  while (end < text.size()) {
+    const QChar ch = text.at(end);
+    const bool body = ch.isLetterOrNumber() ||
+                      QStringLiteral("_-.~:/?#[]@!$&'()*+,;=%").contains(ch);
+    if (!body) {
+      break;
+    }
+    ++end;
+  }
+  while (end > start &&
+         QStringLiteral(".,;:!?)]}\"'").contains(text.at(end - 1))) {
+    --end;
+  }
+  // "https://" with nothing after it is not a link.
+  const int prefix =
+      has_scheme ? (head.startsWith(QStringLiteral("https://")) ? 8 : 7) : 4;
+  if (end - start <= prefix) {
+    return start;
+  }
+  return end;
+}
+
 }  // namespace
 
 QString InlineHtml(const QString& text) {
@@ -305,6 +348,26 @@ QString InlineHtml(const QString& text) {
           index = end + 1;
           continue;
         }
+      }
+    }
+    // Only a candidate's first character can start a bare URL. Testing it
+    // before calling BareUrlEnd keeps its QString::mid off the per-character
+    // hot path: it ran on every character of every rebuild otherwise.
+    const QChar lead = text.at(index);
+    if (lead == QLatin1Char('h') || lead == QLatin1Char('H') ||
+        lead == QLatin1Char('w') || lead == QLatin1Char('W')) {
+      const int url_end = BareUrlEnd(text, index);
+      if (url_end > index) {
+        const QString token = text.mid(index, url_end - index);
+        const QString href = token.contains(QStringLiteral("://"))
+                                 ? token
+                                 : QStringLiteral("https://") + token;
+        html += QStringLiteral(
+                    "<a href=\"%1\" style=\"color:#4C8DFF;"
+                    "text-decoration:none;\">%2</a>")
+                    .arg(EscapeHtml(href), EscapeHtml(token));
+        index = url_end;
+        continue;
       }
     }
     if (text.at(index) == '[') {

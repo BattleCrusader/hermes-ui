@@ -5,11 +5,11 @@
 > LOC. This report covers only the rows below. See `TODO.md` for the
 > full parity queue.
 
-Generated: `2026-12-23T22:59:43Z`
+Generated: `2026-12-25T21:50:57Z`
 
 - Desktop tests: **83 passed / 3 files** (`PASS`)
 - Desktop e2e preferences journey: **passed**
-- Native inventory: 271 named widgets
+- Native inventory: 301 named widgets
 
 ## Gateway REST route audit (non-blocking)
 

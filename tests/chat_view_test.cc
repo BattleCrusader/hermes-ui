@@ -101,6 +101,39 @@ std::shared_ptr<hermes::ui::ProfileSnapshot> SnapshotWithSelectableUrl() {
   return snapshot;
 }
 
+// A reply carrying both link shapes a transcript can hold: a markdown anchor
+// with a label and a bare URL the GFM autolink turns into an anchor.
+std::shared_ptr<hermes::ui::ProfileSnapshot> SnapshotWithLinks() {
+  auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
+  snapshot->name = QStringLiteral("default");
+  snapshot->label = QStringLiteral("default");
+  snapshot->revision = 1;
+  hermes::ui::ChatMessage message;
+  message.role = hermes::ui::MessageRole::kAssistant;
+  message.author = QStringLiteral("Hermes");
+  message.timestamp = QDateTime(QDate(2026, 1, 2), QTime(10, 30));
+  hermes::ui::MessageBlock paragraph;
+  paragraph.kind = hermes::ui::BlockKind::kParagraph;
+  paragraph.text = QStringLiteral(
+      "Open [the docs](https://example.com/docs) or "
+      "https://bare.example/x for the list.");
+  message.blocks.push_back(paragraph);
+  // The reply shape the desktop's shopping answers use: links inside a table.
+  hermes::ui::MessageBlock table;
+  table.kind = hermes::ui::BlockKind::kTable;
+  table.detail = QStringLiteral(
+      "<table cellspacing='0' cellpadding='5' border='1' "
+      "style='border-collapse:collapse;'>"
+      "<tr><th>Seller</th><th>Link</th></tr>"
+      "<tr><td>LG Spare Part AU</td>"
+      "<td><a href=\"https://lgsparepart.com.au\">"
+      "lgsparepart.com.au</a></td></tr>"
+      "</table>");
+  message.blocks.push_back(table);
+  snapshot->messages.push_back(message);
+  return snapshot;
+}
+
 std::shared_ptr<hermes::ui::ProfileSnapshot> SnapshotWithTable() {
   auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
   snapshot->name = QStringLiteral("default");
@@ -273,6 +306,11 @@ class ChatViewTest : public QObject {
   void transcriptPlainSelectionMatchesVisibleText();
   void streamingUpdateReusesLayoutAndKeepsSelection();
   void detachedChatWindowSharesSnapshotAndComposer();
+  void markdownLinkifiesBareUrls();
+  void transcriptLinksOpenInBrowser();
+  void caretAnimatesOnlyWhileStreaming();
+  void transcriptPaintsOnlyTheVisibleBand();
+  void documentsClipToTheViewportWithoutLosingInk();
 };
 
 void ChatViewTest::reasoningBlockCollapsesAndExpandsOnClick() {
@@ -519,11 +557,13 @@ void ChatViewTest::appearancePreferencesReshapeTranscript() {
   view.SetReasoningCollapsedByDefault(true);
   QVERIFY(!view.ReasoningExpanded(0));
 
-  QVERIFY(view.IsCaretAnimatingForTest());
+  // Nothing is streaming in this snapshot, so there is no caret to blink and
+  // the animation timer stays off: an idle transcript must not repaint itself.
+  QVERIFY(!view.IsCaretAnimatingForTest());
   view.SetAnimationsEnabled(false);
   QVERIFY(!view.IsCaretAnimatingForTest());
   view.SetAnimationsEnabled(true);
-  QVERIFY(view.IsCaretAnimatingForTest());
+  QVERIFY(!view.IsCaretAnimatingForTest());
 }
 
 void ChatViewTest::consecutiveQuoteLinesRenderAsOneCard() {
@@ -2521,6 +2561,232 @@ void ChatViewTest::streamingPinsLatestUntilTheReaderScrollsAway() {
   QTest::qWait(30);
   QCOMPARE(bar->value(), bar->maximum());
   QVERIFY(view.FollowsLatest());
+}
+
+void ChatViewTest::markdownLinkifiesBareUrls() {
+  const QString html = hermes::ui::InlineHtml(QStringLiteral(
+      "Docs at https://example.com/a?b=1. Or www.example.org, plus main.cc."));
+  QVERIFY2(
+      html.contains(QStringLiteral("<a href=\"https://example.com/a?b=1\"")),
+      qPrintable(html));
+  // The sentence's full stop stays outside the anchor.
+  QVERIFY2(html.contains(QStringLiteral(">https://example.com/a?b=1</a>")),
+           qPrintable(html));
+  QVERIFY2(html.contains(QStringLiteral("<a href=\"https://www.example.org\"")),
+           qPrintable(html));
+  // A file name in prose is not a URL.
+  QVERIFY2(!html.contains(QStringLiteral("href=\"main.cc\"")),
+           qPrintable(html));
+  // An inline code span keeps its own styling, URL or not.
+  const QString code = hermes::ui::InlineHtml(
+      QStringLiteral("Run `https://code.example/x` now"));
+  QVERIFY2(!code.contains(QStringLiteral("<a ")), qPrintable(code));
+  // Explicit markdown links still win over the bare-URL scan.
+  const QString linked =
+      hermes::ui::InlineHtml(QStringLiteral("[Docs](https://docs.example/y)"));
+  QVERIFY2(linked.contains(QStringLiteral("href=\"https://docs.example/y\"")),
+           qPrintable(linked));
+  QVERIFY2(linked.contains(QStringLiteral(">Docs</a>")), qPrintable(linked));
+}
+
+void ChatViewTest::transcriptLinksOpenInBrowser() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(1000, 620);
+  view.show();
+  view.SetContentMaxWidth(600);
+  QStringList opened;
+  view.SetOpenUrlHandler(
+      [&opened](const QString& url) { opened.push_back(url); });
+  view.SetSnapshot(SnapshotWithLinks());
+  QTest::qWait(30);
+
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
+  QCOMPARE(rects.size(), std::size_t(1));
+  const QRectF text = rects.front().second;
+  const QFontMetricsF metrics(theme.UiFont(13, QFont::Normal));
+  const qreal y = text.top() + text.height() / 2.0;
+  // Rendered text: "Open the docs or https://bare.example/x for the list."
+  const QString rendered =
+      QStringLiteral("Open the docs or https://bare.example/x for the list.");
+  QWidget* transcript = view.widget();
+
+  const QPointF anchor_point(
+      text.left() + metrics.horizontalAdvance(QStringLiteral("Open the ")) +
+          metrics.horizontalAdvance(QStringLiteral("docs")) / 2.0,
+      y);
+  const QPointF bare_point(
+      text.left() +
+          metrics.horizontalAdvance(QStringLiteral("Open the docs or ")) +
+          metrics.horizontalAdvance(QStringLiteral("https://bare.example/x")) /
+              2.0,
+      y);
+
+  // Hit testing agrees with what the renderer coloured as a link.
+  QCOMPARE(view.LinkAtForTest(anchor_point),
+           QStringLiteral("https://example.com/docs"));
+  QCOMPARE(view.LinkAtForTest(bare_point),
+           QStringLiteral("https://bare.example/x"));
+  QVERIFY(view.LinkAtForTest(QPointF(text.left() + 6, y)).isEmpty());
+
+  // Hover: the pointer changes to a hand and the tooltip names the target.
+  QMouseEvent hover(QEvent::MouseMove, anchor_point, anchor_point, Qt::NoButton,
+                    Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(transcript, &hover);
+  QCOMPARE(transcript->cursor().shape(), Qt::PointingHandCursor);
+  QCOMPARE(transcript->toolTip(), QStringLiteral("https://example.com/docs"));
+  QMouseEvent away(QEvent::MouseMove, QPointF(text.left() + 6, y),
+                   QPointF(text.left() + 6, y), Qt::NoButton, Qt::NoButton,
+                   Qt::NoModifier);
+  QApplication::sendEvent(transcript, &away);
+  QVERIFY(transcript->cursor().shape() != Qt::PointingHandCursor);
+
+  // A click follows the link, once, for both shapes.
+  QTest::mouseClick(transcript, Qt::LeftButton, Qt::NoModifier,
+                    anchor_point.toPoint());
+  QTest::qWait(10);
+  QTest::mouseClick(transcript, Qt::LeftButton, Qt::NoModifier,
+                    bare_point.toPoint());
+  QTest::qWait(10);
+  QCOMPARE(opened, (QStringList{QStringLiteral("https://example.com/docs"),
+                                QStringLiteral("https://bare.example/x")}));
+
+  // Dragging out of a link selects text instead of opening it.
+  const QPointF to(text.left() + metrics.horizontalAdvance(rendered), y);
+  QTest::mousePress(transcript, Qt::LeftButton, Qt::NoModifier,
+                    anchor_point.toPoint());
+  QMouseEvent drag(QEvent::MouseMove, to, to, Qt::NoButton, Qt::LeftButton,
+                   Qt::NoModifier);
+  QApplication::sendEvent(transcript, &drag);
+  QTest::mouseRelease(transcript, Qt::LeftButton, Qt::NoModifier, to.toPoint());
+  QCOMPARE(opened.size(), 2);
+  QVERIFY(!view.SelectedTextForTest().trimmed().isEmpty());
+
+  // Links inside a table cell are clickable too: scan the laid-out table for
+  // the first point that reports a link and follow it.
+  const auto tables = view.BlockRectsForTest(hermes::ui::BlockKind::kTable);
+  QCOMPARE(tables.size(), std::size_t(1));
+  const QRectF table_rect = tables.front().first;
+  QPointF cell_point;
+  QString cell_url;
+  for (qreal probe_y = table_rect.top() + 2;
+       probe_y < table_rect.bottom() && cell_url.isEmpty(); probe_y += 2) {
+    for (qreal probe_x = table_rect.left() + 2; probe_x < table_rect.right();
+         probe_x += 3) {
+      const QPointF probe(probe_x, probe_y);
+      const QString hit = view.LinkAtForTest(probe);
+      if (!hit.isEmpty()) {
+        cell_point = probe;
+        cell_url = hit;
+        break;
+      }
+    }
+  }
+  QCOMPARE(cell_url, QStringLiteral("https://lgsparepart.com.au"));
+  QTest::mouseClick(transcript, Qt::LeftButton, Qt::NoModifier,
+                    cell_point.toPoint());
+  QTest::qWait(10);
+  QCOMPARE(opened.size(), 3);
+  QCOMPARE(opened.back(), QStringLiteral("https://lgsparepart.com.au"));
+}
+
+void ChatViewTest::caretAnimatesOnlyWhileStreaming() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(900, 620);
+  view.show();
+
+  // A finished transcript has no caret to blink, so the timer never ticks.
+  view.SetSnapshot(SnapshotWithDisplayBlocks());
+  QTest::qWait(20);
+  QVERIFY2(!view.IsCaretAnimatingForTest(),
+           "an idle transcript must not repaint itself");
+
+  // A streaming reply brings the blink back; the preference still mutes it.
+  auto streaming = SnapshotWithReasoning(true);
+  streaming->revision = 2;
+  view.SetSnapshot(streaming);
+  QTest::qWait(20);
+  QVERIFY(view.IsCaretAnimatingForTest());
+  view.SetAnimationsEnabled(false);
+  QVERIFY(!view.IsCaretAnimatingForTest());
+  view.SetAnimationsEnabled(true);
+  QVERIFY(view.IsCaretAnimatingForTest());
+
+  // The turn finishing stops the timer again.
+  auto settled = SnapshotWithReasoning(false);
+  settled->revision = 3;
+  view.SetSnapshot(settled);
+  QTest::qWait(20);
+  QVERIFY2(!view.IsCaretAnimatingForTest(),
+           "a settled turn must stop the blink");
+}
+
+void ChatViewTest::transcriptPaintsOnlyTheVisibleBand() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(900, 620);
+  view.show();
+  view.SetSnapshot(LongSessionSnapshot(QStringLiteral("session-a"), 1));
+  QTest::qWait(30);
+  QVERIFY(view.widget()->height() > view.viewport()->height() * 3);
+
+  // A full-widget repaint (what a bare update() does for a tall scrolled
+  // widget) marks the whole transcript dirty; only the messages inside the
+  // viewport may be painted.
+  view.widget()->repaint(view.widget()->rect());
+  QTest::qWait(30);
+  const int painted = view.LastPaintedMessageCountForTest();
+  QVERIFY2(painted > 0, "the viewport band must still paint");
+  QVERIFY2(painted < 12,
+           qPrintable(QStringLiteral("a full repaint painted %1 of 24 messages")
+                          .arg(painted)));
+
+  // Scrolled to the middle, the band moves with the viewport.
+  view.verticalScrollBar()->setValue(view.verticalScrollBar()->maximum() / 2);
+  QTest::qWait(30);
+  view.widget()->repaint(view.widget()->rect());
+  QTest::qWait(30);
+  QVERIFY(view.LastPaintedMessageCountForTest() < 12);
+}
+
+void ChatViewTest::documentsClipToTheViewportWithoutLosingInk() {
+  auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
+  snapshot->name = QStringLiteral("default");
+  snapshot->label = QStringLiteral("default");
+  snapshot->revision = 1;
+  hermes::ui::ChatMessage message;
+  message.role = hermes::ui::MessageRole::kAssistant;
+  message.author = QStringLiteral("Hermes");
+  message.timestamp = QDateTime::currentDateTime();
+  message.reasoning = QString(4000, QLatin1Char('r'));
+  hermes::ui::MessageBlock block;
+  block.kind = hermes::ui::BlockKind::kParagraph;
+  block.text = QStringLiteral("Visible answer.");
+  message.blocks.push_back(block);
+  snapshot->messages.push_back(message);
+
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(700, 480);
+  view.show();
+  view.SetReasoningCollapsedByDefault(false);
+  view.SetSnapshot(snapshot);
+  QTest::qWait(40);
+
+  // Documents are clipped to the exposed band before they draw. An empty clip
+  // would paint the transcript blank, so prove the text still leaves ink.
+  const QImage shot = view.grab().toImage();
+  int ink = 0;
+  for (int y = 0; y < shot.height(); ++y) {
+    for (int x = 0; x < shot.width(); ++x) {
+      if (qGray(shot.pixel(x, y)) < 200) {
+        ++ink;
+      }
+    }
+  }
+  QVERIFY2(ink > 500,
+           qPrintable(QStringLiteral("only %1 ink pixels").arg(ink)));
 }
 
 QTEST_MAIN(ChatViewTest)

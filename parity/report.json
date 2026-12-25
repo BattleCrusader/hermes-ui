@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-12-23T22:59:43Z",
+  "generated_at": "2026-12-25T21:50:57Z",
   "desktop_tests": {
     "passed": true,
     "tests": 83,
     "files": 3,
-    "summary": "   Duration  15.57s (transform 15.57s, setup 1.13s, import 26.52s, tests 5.43s, environment 2.26s)"
+    "summary": "   Duration  21.54s (transform 18.90s, setup 1.36s, import 32.84s, tests 8.85s, environment 2.81s)"
   },
-  "native_inventory": "271 named widgets",
+  "native_inventory": "301 named widgets",
   "desktop_e2e": "passed",
   "rest_routes": {
     "backend_routes": 365,

@@ -7,6 +7,7 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
 #include <QFileInfo>
@@ -30,10 +31,12 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QStringList>
+#include <QStyleHints>
 #include <QTemporaryFile>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextBrowser>
+#include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextLayout>
@@ -166,6 +169,57 @@ std::pair<int, int> ExpandUrlWord(const QString& text, int start, int end) {
     --end;
   }
   return {start, end};
+}
+
+// A transcript link the browser can open. The renderer also emits anchors for
+// in-app references ("citation:5"), and those must never reach the OS as URLs.
+bool IsExternalUrl(const QString& url) {
+  const QString lower = url.trimmed().toLower();
+  return lower.startsWith(QStringLiteral("http://")) ||
+         lower.startsWith(QStringLiteral("https://")) ||
+         lower.startsWith(QStringLiteral("mailto:"));
+}
+
+// GFM linkifies a bare token only when it carries a scheme or a www. prefix, so
+// a file name in prose ("main.cc") never turns into a link. `offset` is the
+// character under the pointer; the token around it is returned as an absolute
+// URL (www. gets an https:// prefix), or empty when it is not one.
+QString BareUrlAt(const QString& text, int offset) {
+  if (text.isEmpty()) {
+    return {};
+  }
+  const int probe = std::clamp(offset, 0, static_cast<int>(text.size()) - 1);
+  const auto [start, end] = ExpandUrlWord(text, probe, probe + 1);
+  if (end <= start) {
+    return {};
+  }
+  const QString token = text.mid(start, end - start);
+  const QString lower = token.toLower();
+  if (lower.startsWith(QStringLiteral("http://")) ||
+      lower.startsWith(QStringLiteral("https://")) ||
+      lower.startsWith(QStringLiteral("mailto:"))) {
+    return token;
+  }
+  if (lower.startsWith(QStringLiteral("www."))) {
+    return QStringLiteral("https://") + token;
+  }
+  return {};
+}
+
+// The anchor covering `offset`, or empty. Hit testing reports the boundary
+// nearest the pointer, so a click on the right half of the last glyph reports
+// the character after the link and both sides of the boundary are checked.
+QString AnchorHrefAt(const QTextDocument& document, int offset) {
+  const int limit = std::max(0, document.characterCount() - 1);
+  QTextCursor cursor(const_cast<QTextDocument*>(&document));
+  for (const int probe : {offset, offset - 1}) {
+    cursor.setPosition(std::clamp(probe + 1, 0, limit));
+    const QTextCharFormat format = cursor.charFormat();
+    if (format.isAnchor() && !format.anchorHref().isEmpty()) {
+      return format.anchorHref();
+    }
+  }
+  return {};
 }
 
 qreal PlainTextOrigin(const QRectF& rect, const QString& text,
@@ -395,20 +449,38 @@ QString ParagraphHtml(const QString& text, const Theme& theme) {
       .arg(theme.foreground.name(), escaped);
 }
 
-void DrawStreamingCaret(QPainter& painter, const QTextDocument& document,
-                        const QRectF& rect, const QColor& color) {
+QRectF StreamingCaretRect(const QTextDocument& document, const QRectF& rect) {
   const QTextBlock block = document.lastBlock();
   const QTextLayout* layout = block.layout();
   if (layout == nullptr || layout->lineCount() == 0) {
-    painter.fillRect(QRectF(rect.left(), rect.top(), 2, 13), color);
-    return;
+    return QRectF(rect.left(), rect.top(), 2, 13);
   }
   const QTextLine line = layout->lineAt(layout->lineCount() - 1);
   const QRectF block_rect = document.documentLayout()->blockBoundingRect(block);
   const qreal x = rect.left() + line.naturalTextWidth() + 2;
   const qreal y =
       rect.top() + block_rect.top() + line.y() + (line.height() - 13) / 2.0;
-  painter.fillRect(QRectF(x, y, 2, 13), color);
+  return QRectF(x, y, 2, 13);
+}
+
+void DrawStreamingCaret(QPainter& painter, const QTextDocument& document,
+                        const QRectF& rect, const QColor& color) {
+  painter.fillRect(StreamingCaretRect(document, rect), color);
+}
+
+// Paints only the part of a document the painter can actually show.
+// QTextDocument::drawContents(QPainter*) with no rect is *unclipped*: it lays
+// out and shapes every line of the block, so one long answer or expanded
+// reasoning trace re-shaped its whole text on every repaint. The clip is in
+// document coordinates, so call this after the translate that positions the
+// document.
+void DrawDocument(QPainter& painter, QTextDocument& document) {
+  const QRectF bounds(QPointF(0, 0), document.size());
+  const QRectF clip = painter.clipBoundingRect().intersected(bounds);
+  if (clip.isEmpty()) {
+    return;
+  }
+  document.drawContents(&painter, clip);
 }
 
 }  // namespace
@@ -462,6 +534,12 @@ class TranscriptWidget : public QWidget {
   }
   void SetDeleteConversationHandler(std::function<void()> handler) {
     delete_conversation_handler_ = std::move(handler);
+  }
+  void SetOpenUrlHandler(std::function<void(const QString&)> handler) {
+    open_url_handler_ = std::move(handler);
+  }
+  QString LinkAtForTest(const QPointF& position) const {
+    return LinkAt(position);
   }
   void TriggerMessageActionForTest(const QString& action, int message_index,
                                    const QString& value) {
@@ -638,6 +716,7 @@ class TranscriptWidget : public QWidget {
   void SetChatFontScale(double scale);
   void SetCodeFontScale(double scale);
   bool IsCaretAnimatingForTest() const;
+  int LastPaintedMessageCountForTest() const { return painted_message_count_; }
   int LastReusedMessageCountForTest() const;
   int LastSelectableRunsRebuiltMessagesForTest() const;
 
@@ -737,6 +816,11 @@ class TranscriptWidget : public QWidget {
   };
   const std::vector<TextRun>& SelectableRuns() const;
   void InvalidateSelectableRuns() const;
+  // The external URL under `position` (anchor or bare URL), or empty. Shared by
+  // the click handler, the hover cursor and the context menu so all three agree
+  // on what counts as a link.
+  QString LinkAt(const QPointF& position) const;
+  void OpenLink(const QString& url);
   std::vector<SelectionFragment> SelectionFragments(
       const std::vector<TextRun>& runs) const;
   std::vector<SelectionFragment> SelectionFragmentsBetween(
@@ -761,6 +845,9 @@ class TranscriptWidget : public QWidget {
   bool HasSelection() const;
   void ClearSelection();
   void PaintSelection(QPainter& painter);
+  bool HasStreamingMessage() const;
+  QRectF StreamingCaretBand() const;
+  void UpdateCaretAnimation();
 
   void BuildAssistantMessage(const ChatMessage& message, qreal width,
                              qreal start_y, std::size_t message_index,
@@ -813,6 +900,11 @@ class TranscriptWidget : public QWidget {
   int hovered_message_ = -1;
   int hovered_unit_ = -1;
   QString hovered_action_;
+  // URL under the pointer, so the cursor only changes when the link changes.
+  QString hovered_link_;
+  // Where the current press started: a release without travel is a click, and
+  // a click on a link follows it instead of collapsing a selection.
+  QPointF press_position_;
   QString search_query_;
   std::vector<std::size_t> search_matches_;
   int search_current_ = -1;
@@ -825,6 +917,7 @@ class TranscriptWidget : public QWidget {
   std::function<void(const ChatMessage&, const QString&)> read_aloud_handler_;
   std::function<void(const ChatMessage&, const QString&)> pin_handler_;
   std::function<void(const QString&, const QString&)> code_preview_handler_;
+  std::function<void(const QString&)> open_url_handler_;
   std::set<QString> expanded_tools_;
   // Building runs walks every laid-out message and elides plain text. Selection
   // hit testing used to do that on every mouse move (and again while painting),
@@ -853,6 +946,9 @@ class TranscriptWidget : public QWidget {
   int content_height_ = 0;
   bool caret_visible_ = true;
   QTimer* caret_timer_ = nullptr;
+  // Messages painted by the last paintEvent; a regression seam for the
+  // visible-band clip (a full-widget update once painted the whole session).
+  mutable int painted_message_count_ = 0;
   qreal content_max_width_ = kMaxContentWidth;
   bool show_timestamps_ = true;
   bool reasoning_collapsed_ = true;
@@ -872,9 +968,19 @@ TranscriptWidget::TranscriptWidget(const Theme& theme, QWidget* parent)
   caret_timer_->setInterval(530);
   connect(caret_timer_, &QTimer::timeout, this, [this]() {
     caret_visible_ = !caret_visible_;
-    update();
+    // Repaint only the caret's band: blinking a 2px cursor must not re-shape
+    // every message on screen.
+    const QRectF band = StreamingCaretBand();
+    if (band.isNull()) {
+      update();
+    } else {
+      update(band.toAlignedRect());
+    }
   });
-  caret_timer_->start();
+  // Started by UpdateCaretAnimation() only while a message is streaming. An
+  // idle transcript has nothing to blink, and a full-widget update twice a
+  // second pinned the UI thread at 100% on a long session.
+  caret_timer_->stop();
 }
 
 void TranscriptWidget::SetTheme(const Theme& theme) {
@@ -938,13 +1044,7 @@ void TranscriptWidget::SetAnimationsEnabled(bool enabled) {
     return;
   }
   animations_enabled_ = enabled;
-  if (!animations_enabled_) {
-    caret_timer_->stop();
-    caret_visible_ = false;
-  } else if (!caret_timer_->isActive()) {
-    caret_visible_ = true;
-    caret_timer_->start();
-  }
+  UpdateCaretAnimation();
   update();
 }
 
@@ -977,6 +1077,49 @@ void TranscriptWidget::SetCodeFontScale(double scale) {
 bool TranscriptWidget::IsCaretAnimatingForTest() const {
   return animations_enabled_ && caret_timer_ != nullptr &&
          caret_timer_->isActive();
+}
+
+bool TranscriptWidget::HasStreamingMessage() const {
+  for (const LaidMessage& message : messages_) {
+    if (message.source.streaming) {
+      return true;
+    }
+  }
+  return false;
+}
+
+QRectF TranscriptWidget::StreamingCaretBand() const {
+  for (auto it = messages_.rbegin(); it != messages_.rend(); ++it) {
+    if (!it->source.streaming || it->blocks.empty()) {
+      continue;
+    }
+    const LaidBlock& last = it->blocks.back();
+    if (last.document) {
+      return StreamingCaretRect(*last.document, BlockTextRect(last))
+          .adjusted(-3, -3, 7, 7);
+    }
+  }
+  return {};
+}
+
+void TranscriptWidget::UpdateCaretAnimation() {
+  if (caret_timer_ == nullptr) {
+    return;
+  }
+  // Blink only while a message is actually streaming. The caret is drawn on
+  // the streaming message's last line, so an idle transcript has nothing to
+  // animate and the tick would only cost a repaint.
+  if (animations_enabled_ && HasStreamingMessage()) {
+    if (!caret_timer_->isActive()) {
+      caret_visible_ = true;
+      caret_timer_->start();
+    }
+    return;
+  }
+  if (caret_timer_->isActive()) {
+    caret_timer_->stop();
+  }
+  caret_visible_ = true;
 }
 
 int TranscriptWidget::LastReusedMessageCountForTest() const {
@@ -1467,6 +1610,46 @@ TranscriptWidget::TextPosition TranscriptWidget::TextPositionAt(
   return result;
 }
 
+QString TranscriptWidget::LinkAt(const QPointF& position) const {
+  const TextPosition hit = TextPositionAt(position);
+  if (hit.run < 0) {
+    return {};
+  }
+  const std::vector<TextRun>& runs = SelectableRuns();
+  if (hit.run >= static_cast<int>(runs.size())) {
+    return {};
+  }
+  const TextRun& run = runs[hit.run];
+  if (!run.document) {
+    return BareUrlAt(run.plain, hit.offset);
+  }
+  const QString href = AnchorHrefAt(*run.document, hit.offset);
+  if (IsExternalUrl(href)) {
+    return href.trimmed();
+  }
+  // The renderer linkifies bare URLs for markdown links and GFM literals, but
+  // a transcript built before that still holds the URL as plain text: follow it
+  // from the text itself so old conversations are clickable too.
+  QTextCursor cursor(run.document.get());
+  cursor.setPosition(std::clamp(
+      hit.offset, 0, std::max(0, run.document->characterCount() - 1)));
+  const QTextBlock block = cursor.block();
+  return BareUrlAt(block.text(), hit.offset - block.position());
+}
+
+void TranscriptWidget::OpenLink(const QString& url) {
+  if (url.isEmpty()) {
+    return;
+  }
+  if (open_url_handler_) {
+    open_url_handler_(url);
+    return;
+  }
+  // Hands the URL to the default browser's front-most window; the app never
+  // spawns its own window, so the reader stays in one place.
+  QDesktopServices::openUrl(QUrl(url));
+}
+
 QString TranscriptWidget::DocumentRange(const QTextDocument& document,
                                         int start, int end) {
   const int limit = std::max(0, document.characterCount() - 1);
@@ -1847,9 +2030,22 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
     }
     break;
   }
-  const QString tooltip = action == QStringLiteral("edit")
-                              ? QStringLiteral("Edit and resend")
-                              : ActionTooltip(action);
+  // A link under the pointer wins over a painted chip: the chip rects are
+  // generous and must not turn a clickable URL into a copy button.
+  const QString link = action.isEmpty() ? LinkAt(position) : QString();
+  if (link != hovered_link_) {
+    hovered_link_ = link;
+    if (link.isEmpty()) {
+      unsetCursor();
+    } else {
+      setCursor(Qt::PointingHandCursor);
+    }
+  }
+  const QString tooltip = !link.isEmpty()
+                              ? link
+                              : (action == QStringLiteral("edit")
+                                     ? QStringLiteral("Edit and resend")
+                                     : ActionTooltip(action));
   if (tooltip != toolTip()) {
     setToolTip(tooltip);
   }
@@ -1866,6 +2062,7 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
 void TranscriptWidget::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton) {
     const QPointF position = event->position();
+    press_position_ = position;
     for (std::size_t index = 0; index < messages_.size(); ++index) {
       const LaidMessage& message = messages_[index];
       if (!message.branch_rect.isNull() &&
@@ -2029,6 +2226,23 @@ void TranscriptWidget::mousePressEvent(QMouseEvent* event) {
 
 void TranscriptWidget::mouseReleaseEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && selecting_) {
+    // A press and release on the same spot is a click: on a link it follows
+    // the URL, anywhere else it collapses the selection as before. Travel means
+    // the reader was selecting text (possibly out of a link), so the link is
+    // left alone.
+    const bool travelled =
+        (event->position() - press_position_).manhattanLength() >
+        QGuiApplication::styleHints()->startDragDistance();
+    if (!travelled && !selecting_words_) {
+      const QString link = LinkAt(event->position());
+      if (!link.isEmpty()) {
+        selecting_ = false;
+        ClearSelection();
+        OpenLink(link);
+        event->accept();
+        return;
+      }
+    }
     const TextPosition previous = selection_cursor_;
     const TextPosition next = TextPositionAt(event->position());
     if (selecting_words_) {
@@ -2126,6 +2340,14 @@ void TranscriptWidget::contextMenuEvent(QContextMenuEvent* event) {
     body += block.source.text;
   }
   QMenu menu(this);
+  const QString link = LinkAt(position);
+  QAction* open_link = nullptr;
+  QAction* copy_link = nullptr;
+  if (!link.isEmpty()) {
+    open_link = menu.addAction(QStringLiteral("Open link"));
+    copy_link = menu.addAction(QStringLiteral("Copy link address"));
+    menu.addSeparator();
+  }
   QAction* copy_selection = nullptr;
   if (HasSelection()) {
     copy_selection = menu.addAction(QStringLiteral("Copy selection"));
@@ -2170,7 +2392,11 @@ void TranscriptWidget::contextMenuEvent(QContextMenuEvent* event) {
     regenerate = menu.addAction(QStringLiteral("Regenerate reply"));
   }
   QAction* chosen = menu.exec(event->globalPos());
-  if (copy_selection != nullptr && chosen == copy_selection) {
+  if (open_link != nullptr && chosen == open_link) {
+    OpenLink(link);
+  } else if (copy_link != nullptr && chosen == copy_link) {
+    QGuiApplication::clipboard()->setText(link);
+  } else if (copy_selection != nullptr && chosen == copy_selection) {
     const QString text = SelectedText();
     if (!text.isEmpty()) {
       QGuiApplication::clipboard()->setText(text);
@@ -2245,6 +2471,7 @@ void TranscriptWidget::SetSnapshot(
     setFixedHeight(0);
     search_matches_.clear();
     search_current_ = -1;
+    UpdateCaretAnimation();
     update();
     return;
   }
@@ -2269,6 +2496,7 @@ void TranscriptWidget::SetSnapshot(
     content_height_ = cached->second.content_height;
     setFixedHeight(content_height_);
     RecomputeSearch();
+    UpdateCaretAnimation();
     update();
     return;
   }
@@ -2311,6 +2539,7 @@ void TranscriptWidget::Rebuild(int reuse_messages, bool preserve_selection) {
     last_reused_messages_ = 0;
     content_height_ = 0;
     setFixedHeight(0);
+    UpdateCaretAnimation();
     return;
   }
 
@@ -2406,6 +2635,7 @@ void TranscriptWidget::Rebuild(int reuse_messages, bool preserve_selection) {
   }
   content_height_ = static_cast<int>(y + 26);
   setFixedHeight(content_height_);
+  UpdateCaretAnimation();
 
   // Only a full layout refreshes the cache. Streaming updates reuse the prefix
   // and would otherwise copy the whole laid-out vector on every token. A stale
@@ -2895,8 +3125,21 @@ void TranscriptWidget::paintEvent(QPaintEvent* event) {
   // The transcript widget is much taller than its scroll viewport. Painting
   // every laid-out message made a profile switch cost scale with transcript
   // length; paint only the exposed band.
-  const QRectF visible = event->rect();
+  QRectF visible = event->rect();
+  // A bare update() -- the caret tick, a hover, a selection change -- marks the
+  // whole widget dirty, so event->rect() is the full transcript height. Clamp
+  // it to what the scroll viewport actually shows: one 2px caret used to
+  // reshuffle every message's QTextDocuments twice a second on a long session.
+  const QRect on_screen = visibleRegion().boundingRect();
+  if (!on_screen.isEmpty()) {
+    visible &= QRectF(on_screen);
+  }
+  // Set the clip explicitly: QPainter's own region starts out empty (the
+  // expose band lives in the paint device's system clip), and the document
+  // paints below clip themselves to `clipBoundingRect()`.
+  painter.setClipRect(visible);
   painter.fillRect(visible, theme_.background);
+  painted_message_count_ = 0;
 
   if (!snapshot_) {
     return;
@@ -2906,6 +3149,7 @@ void TranscriptWidget::paintEvent(QPaintEvent* event) {
       continue;
     }
     PaintMessage(painter, message);
+    ++painted_message_count_;
   }
   PaintSelection(painter);
 }
@@ -3010,7 +3254,7 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
     if (message.bubble_document) {
       painter.save();
       painter.translate(message.bubble.left() + 13, message.bubble.top() + 6);
-      message.bubble_document->drawContents(&painter);
+      DrawDocument(painter, *message.bubble_document);
       painter.restore();
     }
     PaintMessageActions(painter, message);
@@ -3024,7 +3268,7 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
     if (message.bubble_document) {
       painter.save();
       painter.translate(message.bubble.left() + 12, message.bubble.top() + 10);
-      message.bubble_document->drawContents(&painter);
+      DrawDocument(painter, *message.bubble_document);
       painter.restore();
     }
     PaintMessageActions(painter, message);
@@ -3103,7 +3347,7 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
       if (block.document) {
         painter.save();
         painter.translate(block.rect.topLeft());
-        block.document->drawContents(&painter);
+        DrawDocument(painter, *block.document);
         painter.restore();
       }
     } else if (block.source.kind == BlockKind::kQuote) {
@@ -3152,7 +3396,7 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
       if (block.document) {
         painter.save();
         painter.translate(BlockTextRect(block).topLeft());
-        block.document->drawContents(&painter);
+        DrawDocument(painter, *block.document);
         painter.restore();
       }
     } else if (block.source.kind == BlockKind::kRule) {
@@ -3162,7 +3406,7 @@ void TranscriptWidget::PaintMessage(QPainter& painter,
     } else if (block.document) {
       painter.save();
       painter.translate(block.rect.topLeft());
-      block.document->drawContents(&painter);
+      DrawDocument(painter, *block.document);
       painter.restore();
     }
   }
@@ -3237,7 +3481,7 @@ void TranscriptWidget::PaintReasoning(QPainter& painter,
                      theme_.accent);
     painter.save();
     painter.translate(message.reasoning_body.topLeft());
-    message.reasoning_document->drawContents(&painter);
+    DrawDocument(painter, *message.reasoning_document);
     painter.restore();
   }
 }
@@ -3281,7 +3525,7 @@ void TranscriptWidget::PaintCodeBlock(QPainter& painter,
     painter.setClipPath(body_clip);
     painter.translate(block.rect.left() + 12,
                       block.rect.top() + kCodeHeaderHeight + 7);
-    block.document->drawContents(&painter);
+    DrawDocument(painter, *block.document);
     painter.restore();
   }
 }
@@ -3731,7 +3975,7 @@ void TranscriptWidget::PaintToolRow(QPainter& painter,
   if (expanded && block.document) {
     painter.save();
     painter.translate(block.rect.left() + 12, block.rect.top() + 32);
-    block.document->drawContents(&painter);
+    DrawDocument(painter, *block.document);
     painter.restore();
   }
 }
@@ -3844,6 +4088,11 @@ QRectF ChatView::MessageBodyRectForTest(int message_index) const {
   return transcript_ == nullptr
              ? QRectF()
              : transcript_->MessageBodyRectForTest(message_index);
+}
+
+int ChatView::LastPaintedMessageCountForTest() const {
+  return transcript_ == nullptr ? 0
+                                : transcript_->LastPaintedMessageCountForTest();
 }
 
 QString ChatView::HoveredCopyUnitTextForTest() const {
@@ -4213,6 +4462,14 @@ void ChatView::SetDeleteConversationHandler(std::function<void()> handler) {
 
 void ChatView::SetCodePreviewHandler(CodePreviewHandler handler) {
   transcript_->SetCodePreviewHandler(std::move(handler));
+}
+
+void ChatView::SetOpenUrlHandler(std::function<void(const QString&)> handler) {
+  transcript_->SetOpenUrlHandler(std::move(handler));
+}
+
+QString ChatView::LinkAtForTest(const QPointF& point) const {
+  return transcript_->LinkAtForTest(point);
 }
 
 void ChatView::TriggerMessageActionForTest(const QString& action,

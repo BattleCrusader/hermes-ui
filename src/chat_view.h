@@ -109,8 +109,15 @@ class ChatView : public QScrollArea {
   using CodePreviewHandler =
       std::function<void(const QString& text, const QString& language)>;
   void SetCodePreviewHandler(CodePreviewHandler handler);
+  // Links in the transcript (markdown anchors and bare URLs) open in the
+  // front-most browser window. Injectable so tests can observe the URL without
+  // launching one.
+  void SetOpenUrlHandler(std::function<void(const QString& url)> handler);
   void SetRequestRespondHandler(
       std::function<void(const QString&, const QJsonObject&)> handler);
+  // Test seam: the external URL a click at `point` would follow, empty when
+  // the pointer is over plain text.
+  QString LinkAtForTest(const QPointF& point) const;
   // Test seam: invoke a painted/context action without opening a popup.
   void TriggerMessageActionForTest(const QString& action, int message_index,
                                    const QString& value = QString());
@@ -125,6 +132,9 @@ class ChatView : public QScrollArea {
   // widget, so the unit it would copy is the only thing a test can observe.
   QString HoveredCopyUnitTextForTest() const;
   QRectF MessageBodyRectForTest(int message_index) const;
+  // Test seam: how many messages the last paintEvent drew. A full-widget
+  // update on a long transcript must still paint only the visible band.
+  int LastPaintedMessageCountForTest() const;
   // Test seam: the actual highlight rectangles painted for the current text
   // selection. Wrapped and multi-paragraph documents must contribute one rect
   // per selected visual line.
