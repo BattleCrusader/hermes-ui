@@ -17,6 +17,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTimer>
+#include <QUrl>
 #include <QWheelEvent>
 #include <QtTest>
 #include <algorithm>
@@ -311,6 +312,10 @@ class ChatViewTest : public QObject {
   void caretAnimatesOnlyWhileStreaming();
   void transcriptPaintsOnlyTheVisibleBand();
   void documentsClipToTheViewportWithoutLosingInk();
+  void tableTextIsSelectableAcrossCells();
+  void selectionStillPaintsAfterIncrementalSnapshotUpdate();
+  void markdownLinkifiesMediaTags();
+  void transcriptMediaLinksFollowDeliveredFile();
 };
 
 void ChatViewTest::reasoningBlockCollapsesAndExpandsOnClick() {
@@ -568,13 +573,12 @@ void ChatViewTest::appearancePreferencesReshapeTranscript() {
 
 void ChatViewTest::consecutiveQuoteLinesRenderAsOneCard() {
   const std::vector<hermes::ui::MessageBlock> blocks =
-      hermes::ui::ParseMarkdown(QStringLiteral(
-          "> first line\n"
-          "> second line\n"
-          ">\n"
-          "> fourth line\n"
-          "\n"
-          "after the quote"));
+      hermes::ui::ParseMarkdown(QStringLiteral("> first line\n"
+                                               "> second line\n"
+                                               ">\n"
+                                               "> fourth line\n"
+                                               "\n"
+                                               "after the quote"));
   std::size_t quote_count = 0;
   for (const hermes::ui::MessageBlock& block : blocks) {
     if (block.kind == hermes::ui::BlockKind::kQuote) {
@@ -619,11 +623,10 @@ void ChatViewTest::quoteCardGetsCodeStyleHeader() {
 
   QString previewed_text;
   QString previewed_language;
-  view.SetCodePreviewHandler(
-      [&](const QString& text, const QString& language) {
-        previewed_text = text;
-        previewed_language = language;
-      });
+  view.SetCodePreviewHandler([&](const QString& text, const QString& language) {
+    previewed_text = text;
+    previewed_language = language;
+  });
 
   auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
   snapshot->name = QStringLiteral("default");
@@ -715,9 +718,9 @@ void ChatViewTest::codeCopyTargetCoversTheWholeLabel() {
   QVERIFY(copy_rect.right() >= card.right() - 5);
 
   QGuiApplication::clipboard()->clear();
-  QTest::mouseClick(view.widget(), Qt::LeftButton, Qt::NoModifier,
-                    QPoint(qRound(label_left + 2),
-                           qRound(copy_rect.center().y())));
+  QTest::mouseClick(
+      view.widget(), Qt::LeftButton, Qt::NoModifier,
+      QPoint(qRound(label_left + 2), qRound(copy_rect.center().y())));
   QCOMPARE(QGuiApplication::clipboard()->text(),
            QStringLiteral("int answer = 42;"));
 }
@@ -743,8 +746,7 @@ void ChatViewTest::copyChipsStayOnPasteableUnits() {
        .text = QStringLiteral("heading")},
       {.kind = hermes::ui::BlockKind::kBullet,
        .text = QStringLiteral("bullet")},
-      {.kind = hermes::ui::BlockKind::kQuote,
-       .text = QStringLiteral("quote")},
+      {.kind = hermes::ui::BlockKind::kQuote, .text = QStringLiteral("quote")},
       {.kind = hermes::ui::BlockKind::kTable,
        .text = QStringLiteral("| a | b |"),
        .detail = QStringLiteral("<table><tr><td>a</td></tr></table>")},
@@ -867,11 +869,10 @@ void ChatViewTest::previewRoutesToSideRailHandler() {
 
   QString previewed_text;
   QString previewed_language;
-  view.SetCodePreviewHandler(
-      [&](const QString& text, const QString& language) {
-        previewed_text = text;
-        previewed_language = language;
-      });
+  view.SetCodePreviewHandler([&](const QString& text, const QString& language) {
+    previewed_text = text;
+    previewed_language = language;
+  });
 
   auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
   snapshot->name = QStringLiteral("default");
@@ -935,8 +936,7 @@ void ChatViewTest::previewRoutesToSideRailHandler() {
   QTest::mouseClick(view.widget(), Qt::LeftButton, Qt::NoModifier,
                     quote_preview.center().toPoint());
   QCOMPARE(previewed_language, QStringLiteral("markdown"));
-  QCOMPARE(previewed_text,
-           QStringLiteral("> quoted line\n> second line"));
+  QCOMPARE(previewed_text, QStringLiteral("> quoted line\n> second line"));
 
   // Normal generated prose is not a text card and has no Preview target.
   for (const hermes::ui::ClickTarget& target : view.ClickTargets()) {
@@ -1065,12 +1065,12 @@ void ChatViewTest::markdownParsesRichBlocksAndInlineSpans() {
 }
 
 void ChatViewTest::markdownUnwrapsPlainTextFences() {
-  const auto explicit_text = hermes::ui::ParseMarkdown(QStringLiteral(
-      "```text\n"
-      "# Heading\n"
-      "\n"
-      "Body with **bold**.\n"
-      "```"));
+  const auto explicit_text =
+      hermes::ui::ParseMarkdown(QStringLiteral("```text\n"
+                                               "# Heading\n"
+                                               "\n"
+                                               "Body with **bold**.\n"
+                                               "```"));
   QCOMPARE(explicit_text.size(), std::size_t(2));
   QCOMPARE(explicit_text[0].kind, hermes::ui::BlockKind::kHeading);
   QCOMPARE(explicit_text[0].text, QStringLiteral("Heading"));
@@ -1080,19 +1080,19 @@ void ChatViewTest::markdownUnwrapsPlainTextFences() {
     QVERIFY(block.kind != hermes::ui::BlockKind::kCode);
   }
 
-  const auto unlabeled = hermes::ui::ParseMarkdown(QStringLiteral(
-      "```\n"
-      "A normal answer, not source code.\n"
-      "```"));
+  const auto unlabeled = hermes::ui::ParseMarkdown(
+      QStringLiteral("```\n"
+                     "A normal answer, not source code.\n"
+                     "```"));
   QCOMPARE(unlabeled.size(), std::size_t(1));
   QCOMPARE(unlabeled[0].kind, hermes::ui::BlockKind::kParagraph);
   QCOMPARE(unlabeled[0].text,
            QStringLiteral("A normal answer, not source code."));
 
-  const auto code = hermes::ui::ParseMarkdown(QStringLiteral(
-      "```cpp\n"
-      "int answer = 42;\n"
-      "```"));
+  const auto code =
+      hermes::ui::ParseMarkdown(QStringLiteral("```cpp\n"
+                                               "int answer = 42;\n"
+                                               "```"));
   QCOMPARE(code.size(), std::size_t(1));
   QCOMPARE(code[0].kind, hermes::ui::BlockKind::kCode);
   QCOMPARE(code[0].language, QStringLiteral("cpp"));
@@ -1748,8 +1748,7 @@ void ChatViewTest::doubleClickDragSelectsWholeWords() {
   view.SetSnapshot(snapshot);
   QTest::qWait(30);
 
-  const auto rects =
-      view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
   QCOMPARE(rects.size(), std::size_t(1));
   const QRectF text = rects.front().second;
   const QString body = QStringLiteral("alpha beta gamma delta");
@@ -1821,10 +1820,8 @@ void ChatViewTest::userPromptKeepsListMarkers() {
 
   // Copy/Edit/Retry read MessageText, so the same source must survive there.
   QString edited;
-  view.SetEditMessageHandler(
-      [&edited](const hermes::ui::ChatMessage&, const QString& text) {
-        edited = text;
-      });
+  view.SetEditMessageHandler([&edited](const hermes::ui::ChatMessage&,
+                                       const QString& text) { edited = text; });
   view.TriggerMessageActionForTest(QStringLiteral("edit"), 0);
   QCOMPARE(edited, list);
 
@@ -1845,15 +1842,15 @@ void ChatViewTest::transcriptSelectionMatchesVisibleUrl() {
   view.SetSnapshot(SnapshotWithSelectableUrl());
   QTest::qWait(30);
 
-  const auto rects =
-      view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
   QCOMPARE(rects.size(), std::size_t(1));
   const QRectF text = rects.front().second;
   const QFontMetricsF metrics(theme.UiFont(13, QFont::Normal));
   const QString body = QStringLiteral("Visit pinderlog.com for the sitemap.");
   const int start = body.indexOf(QStringLiteral("pinderlog.com"));
   const int end = start + QStringLiteral("pinderlog.com").size();
-  const qreal start_x = text.left() + metrics.horizontalAdvance(body.left(start));
+  const qreal start_x =
+      text.left() + metrics.horizontalAdvance(body.left(start));
   const qreal end_x = text.left() + metrics.horizontalAdvance(body.left(end));
   const qreal y = text.top() + text.height() / 2.0;
   QWidget* transcript = view.widget();
@@ -1960,12 +1957,14 @@ void ChatViewTest::transcriptPlainSelectionMatchesVisibleText() {
   QApplication::sendEvent(transcript, &move);
   QTest::mouseRelease(transcript, Qt::LeftButton, Qt::NoModifier, to.toPoint());
   QCOMPARE(view.SelectedTextForTest(), visible);
-  QVERIFY(!view.SelectedTextForTest().contains(QStringLiteral("MUST_NOT_COPY")));
+  QVERIFY(
+      !view.SelectedTextForTest().contains(QStringLiteral("MUST_NOT_COPY")));
 
   // Select-all must also stop at the clipped glyphs. The old full-string run
   // made the invisible suffix copyable even though it was never painted.
   view.SelectAllTextForTest();
-  QVERIFY(!view.SelectedTextForTest().contains(QStringLiteral("MUST_NOT_COPY")));
+  QVERIFY(
+      !view.SelectedTextForTest().contains(QStringLiteral("MUST_NOT_COPY")));
 }
 
 void ChatViewTest::streamingUpdateReusesLayoutAndKeepsSelection() {
@@ -2021,9 +2020,9 @@ void ChatViewTest::promptSubmitTruncationIsExplicit() {
   // the retired truncation parameters (the gateway refuses them as unknown
   // keys, which silently lost every edit and regenerate).
   for (const char* retired :
-       {"confirm_truncate", "truncate_before_row_id",
-        "confirm_empty_truncate", "confirm_deep_truncate",
-        "truncate_before_user_ordinal", "truncate_before_message_id"}) {
+       {"confirm_truncate", "truncate_before_row_id", "confirm_empty_truncate",
+        "confirm_deep_truncate", "truncate_before_user_ordinal",
+        "truncate_before_message_id"}) {
     QVERIFY2(!ordinary.contains(QString::fromLatin1(retired)), retired);
   }
   const QJsonObject queued = hermes::ui::BuildPromptSubmitParams(
@@ -2787,6 +2786,263 @@ void ChatViewTest::documentsClipToTheViewportWithoutLosingInk() {
   }
   QVERIFY2(ink > 500,
            qPrintable(QStringLiteral("only %1 ink pixels").arg(ink)));
+}
+
+void ChatViewTest::tableTextIsSelectableAcrossCells() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(900, 620);
+  view.show();
+  view.SetContentMaxWidth(600);
+
+  auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
+  snapshot->name = QStringLiteral("default");
+  snapshot->label = QStringLiteral("default");
+  snapshot->revision = 1;
+  hermes::ui::ChatMessage message;
+  message.role = hermes::ui::MessageRole::kAssistant;
+  message.author = QStringLiteral("Hermes");
+  message.timestamp = QDateTime(QDate(2026, 1, 2), QTime(10, 30));
+  hermes::ui::MessageBlock table;
+  table.kind = hermes::ui::BlockKind::kTable;
+  table.detail = QStringLiteral(
+      "<table cellspacing='0' cellpadding='0' width='100%' "
+      "style='border-collapse:collapse;'>"
+      "<tr><th align='left' style='padding:6px 9px;'>Check</th>"
+      "<th align='left' style='padding:6px 9px;'>Result</th></tr>"
+      "<tr><td align='left' style='padding:6px 9px;'>Install</td>"
+      "<td align='left' style='padding:6px 9px;'>build 117 shipped</td></tr>"
+      "<tr><td align='left' style='padding:6px 9px;'>Signature</td>"
+      "<td align='left' style='padding:6px 9px;'>verified ok</td></tr>"
+      "</table>");
+  message.blocks.push_back(table);
+  snapshot->messages.push_back(message);
+  view.SetSnapshot(snapshot);
+  QTest::qWait(30);
+
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kTable);
+  QCOMPARE(rects.size(), std::size_t(1));
+  const QRectF text = rects.front().second;
+  // QTextDocumentLayout::hitTest() reports the first cell's block start for
+  // points deeper in a table, so dragging past it selected nothing. Start in
+  // the header and drag down into the last row's second column.
+  QWidget* transcript = view.widget();
+  const QPointF from(text.left() + 12, text.top() + 14);
+  const QPointF to(text.left() + text.width() - 40,
+                   text.top() + text.height() - 14);
+  QTest::mousePress(transcript, Qt::LeftButton, Qt::NoModifier, from.toPoint());
+  QMouseEvent move(QEvent::MouseMove, to, to, Qt::NoButton, Qt::LeftButton,
+                   Qt::NoModifier);
+  QApplication::sendEvent(transcript, &move);
+  QTest::mouseRelease(transcript, Qt::LeftButton, Qt::NoModifier, to.toPoint());
+
+  const QString selected = view.SelectedTextForTest();
+  QVERIFY2(selected.contains(QStringLiteral("Check")), qPrintable(selected));
+  QVERIFY2(selected.contains(QStringLiteral("Result")), qPrintable(selected));
+  QVERIFY2(selected.contains(QStringLiteral("build 117 shipped")),
+           qPrintable(selected));
+  QVERIFY2(selected.contains(QStringLiteral("verified ok")),
+           qPrintable(selected));
+  // Qt puts U+FDD0 between cells; a copied table must read as separate lines,
+  // not as one run-on word and not with invisible boundary characters.
+  QVERIFY2(!selected.contains(QChar(0xFDD0)), qPrintable(selected));
+  QVERIFY2(!selected.contains(QChar(0xFDD1)), qPrintable(selected));
+  QVERIFY2(!selected.contains(QStringLiteral("CheckResult")),
+           qPrintable(selected));
+  QVERIFY2(selected.contains(QStringLiteral("Install\nbuild 117 shipped")),
+           qPrintable(selected));
+  QVERIFY2(view.SelectionRectsForTest().size() >= 3,
+           "each selected table cell must paint its own highlight");
+}
+
+void ChatViewTest::selectionStillPaintsAfterIncrementalSnapshotUpdate() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(1000, 900);
+  view.show();
+  view.SetContentMaxWidth(700);
+
+  const auto build = [](int revision, int paragraphs) {
+    auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
+    snapshot->name = QStringLiteral("default");
+    snapshot->label = QStringLiteral("default");
+    snapshot->revision = revision;
+    hermes::ui::ChatMessage user;
+    user.role = hermes::ui::MessageRole::kUser;
+    user.author = QStringLiteral("User");
+    user.timestamp = QDateTime(QDate(2026, 1, 2), QTime(10, 30));
+    hermes::ui::MessageBlock question;
+    question.kind = hermes::ui::BlockKind::kParagraph;
+    question.text = QStringLiteral("Which text can be selected?");
+    user.blocks.push_back(question);
+    snapshot->messages.push_back(user);
+    hermes::ui::ChatMessage answer;
+    answer.role = hermes::ui::MessageRole::kAssistant;
+    answer.author = QStringLiteral("Hermes");
+    answer.timestamp = QDateTime(QDate(2026, 1, 2), QTime(10, 31));
+    for (int index = 0; index < paragraphs; ++index) {
+      hermes::ui::MessageBlock block;
+      block.kind = hermes::ui::BlockKind::kParagraph;
+      block.text = QStringLiteral(
+                       "Paragraph %1 fills the transcript so the "
+                       "last line sits far from the top.")
+                       .arg(index);
+      answer.blocks.push_back(block);
+    }
+    snapshot->messages.push_back(answer);
+    return snapshot;
+  };
+
+  view.SetSnapshot(build(1, 30));
+  QTest::qWait(20);
+  // Hovering builds the selectable-run cache; without a built cache the next
+  // snapshot would simply invalidate it and never reach the incremental path.
+  view.LinkAtForTest(QPointF(60, 60));
+  // The next snapshot only appends to the tail, which takes the incremental
+  // selectable-runs path. That path must record one offset per message (user
+  // and system messages included) and refuse to reuse a table that does not
+  // match the message count: slicing `runs` at a stale offset re-appends runs
+  // instead of replacing them, leaving the list out of top-to-bottom order so
+  // the band search paints no highlight for a selection far down the document.
+  view.SetSnapshot(build(2, 31));
+  QTest::qWait(20);
+
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
+  QCOMPARE(rects.size(), std::size_t(31));
+  // Select a paragraph that exists in both snapshots, far enough down that the
+  // highlight's repaint band excludes the top of the document.
+  const QRectF middle = rects.at(10).second;
+  QWidget* transcript = view.widget();
+  const QPointF from(middle.left() + 8, middle.top() + 10);
+  const QPointF to(middle.left() + 280, middle.top() + 10);
+  QTest::mousePress(transcript, Qt::LeftButton, Qt::NoModifier, from.toPoint());
+  QMouseEvent move(QEvent::MouseMove, to, to, Qt::NoButton, Qt::LeftButton,
+                   Qt::NoModifier);
+  QApplication::sendEvent(transcript, &move);
+  QTest::mouseRelease(transcript, Qt::LeftButton, Qt::NoModifier, to.toPoint());
+
+  const QString selected = view.SelectedTextForTest();
+  QVERIFY2(selected.contains(QStringLiteral("aragraph 10 fills")),
+           qPrintable(selected));
+  const std::vector<QRectF> highlights = view.SelectionRectsForTest();
+  QVERIFY(!highlights.empty());
+  // Repaint only the highlight's own band, the way a selection drag does:
+  // a full-widget repaint hides an unsorted run list behind a linear sweep.
+  transcript->repaint(
+      highlights.front().toAlignedRect().adjusted(-4, -4, 4, 4));
+  QVERIFY2(view.LastPaintedSelectionRectCountForTest() > 0,
+           "the selection exists in state but its band painted no highlight");
+}
+
+void ChatViewTest::markdownLinkifiesMediaTags() {
+  const QString report = QStringLiteral(
+      "/Volumes/Backup/Obsidian/Default/SSC/2026-12-27/"
+      "BILLION-RESEARCH-REPORT-2026-12-27.md");
+  const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(report));
+  const QString html =
+      hermes::ui::InlineHtml(QStringLiteral("Report ready.\nMEDIA:") + report);
+  QVERIFY2(html.contains(QStringLiteral("href=\"#media:%1\"").arg(encoded)),
+           qPrintable(html));
+  QVERIFY2(html.contains(QStringLiteral(
+               ">File: BILLION-RESEARCH-REPORT-2026-12-27.md</a>")),
+           qPrintable(html));
+  QCOMPARE(hermes::ui::MediaPathFromHref(QStringLiteral("#media:") + encoded),
+           report);
+
+  // Bare, spaced, quoted and bold tags all name the file their extension says.
+  QVERIFY(hermes::ui::InlineHtml(QStringLiteral("MEDIA:/tmp/plot.png"))
+              .contains(QStringLiteral(">Image: plot.png</a>")));
+  QVERIFY(hermes::ui::InlineHtml(QStringLiteral("MEDIA: /tmp/voice.ogg"))
+              .contains(QStringLiteral(">Audio: voice.ogg</a>")));
+  QVERIFY(hermes::ui::InlineHtml(QStringLiteral("MEDIA: /tmp/demo clip.mp4"))
+              .contains(QStringLiteral(">Video: demo clip.mp4</a>")));
+  QVERIFY(hermes::ui::InlineHtml(QStringLiteral("**MEDIA: /tmp/summary.pptx**"))
+              .contains(QStringLiteral(">File: summary.pptx</a></b>")));
+  QVERIFY(hermes::ui::InlineHtml(
+              QStringLiteral("MEDIA:\"/tmp/generated/contract draft.docx\""))
+              .contains(QStringLiteral(">File: contract draft.docx</a>")));
+
+  // Sentence punctuation stays prose; a non-path, a code span and a tag inside
+  // a word are not links.
+  const QString prose = hermes::ui::InlineHtml(
+      QStringLiteral("Open MEDIA:/tmp/notes.md. Thanks"));
+  QVERIFY2(prose.contains(QStringLiteral(">File: notes.md</a>. Thanks")),
+           qPrintable(prose));
+  QVERIFY(!hermes::ui::InlineHtml(QStringLiteral("MEDIA:...")).contains("<a "));
+  QVERIFY(!hermes::ui::InlineHtml(QStringLiteral("xMEDIA:/tmp/notes.md"))
+               .contains("<a "));
+  // Replies wrap the tag in inline code too: the tag still delivers the file,
+  // while ordinary code keeps its code style.
+  const QString coded =
+      hermes::ui::InlineHtml(QStringLiteral("Live shot `MEDIA:/tmp/shot.png`"));
+  QVERIFY2(coded.contains(QStringLiteral(">Image: shot.png</a>")),
+           qPrintable(coded));
+  QVERIFY(!coded.contains(QStringLiteral("<span style")));
+  QVERIFY(hermes::ui::InlineHtml(QStringLiteral("Run `ls /tmp` now"))
+              .contains(QStringLiteral("<span style")));
+}
+
+void ChatViewTest::transcriptMediaLinksFollowDeliveredFile() {
+  const QString report = QStringLiteral(
+      "/Volumes/Backup/Obsidian/Default/SSC/2026-12-27/"
+      "BILLION-RESEARCH-REPORT-2026-12-27.md");
+  auto snapshot = std::make_shared<hermes::ui::ProfileSnapshot>();
+  snapshot->name = QStringLiteral("default");
+  snapshot->label = QStringLiteral("default");
+  snapshot->revision = 1;
+  hermes::ui::ChatMessage message;
+  message.role = hermes::ui::MessageRole::kAssistant;
+  message.author = QStringLiteral("Hermes");
+  message.timestamp = QDateTime(QDate(2026, 1, 2), QTime(10, 30));
+  hermes::ui::MessageBlock paragraph;
+  paragraph.kind = hermes::ui::BlockKind::kParagraph;
+  paragraph.text = QStringLiteral("Your report is ready.\nMEDIA:") + report;
+  message.blocks.push_back(paragraph);
+  snapshot->messages.push_back(message);
+
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::ChatView view(theme);
+  view.resize(1000, 620);
+  view.show();
+  view.SetContentMaxWidth(600);
+  QStringList opened;
+  view.SetOpenUrlHandler(
+      [&opened](const QString& url) { opened.push_back(url); });
+  view.SetSnapshot(snapshot);
+  QTest::qWait(30);
+
+  const auto rects = view.BlockRectsForTest(hermes::ui::BlockKind::kParagraph);
+  QCOMPARE(rects.size(), std::size_t(1));
+  const QRectF text = rects.front().second;
+  QPointF link_point;
+  QString link;
+  for (qreal y = text.top() + 2; y < text.bottom() && link.isEmpty(); y += 2) {
+    for (qreal x = text.left() + 2; x < text.right(); x += 3) {
+      const QString hit = view.LinkAtForTest(QPointF(x, y));
+      if (hit.startsWith(QStringLiteral("#media:"))) {
+        link_point = QPointF(x, y);
+        link = hit;
+        break;
+      }
+    }
+  }
+  QVERIFY2(!link.isEmpty(), "the MEDIA: path is not a link");
+  QCOMPARE(hermes::ui::MediaPathFromHref(link), report);
+
+  // Hover points at the file and names the path, never the encoded href.
+  QWidget* transcript = view.widget();
+  QMouseEvent hover(QEvent::MouseMove, link_point, link_point, Qt::NoButton,
+                    Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(transcript, &hover);
+  QCOMPARE(transcript->cursor().shape(), Qt::PointingHandCursor);
+  QCOMPARE(transcript->toolTip(), report);
+
+  // A click hands the media href to the shell once.
+  QTest::mouseClick(transcript, Qt::LeftButton, Qt::NoModifier,
+                    link_point.toPoint());
+  QTest::qWait(10);
+  QCOMPARE(opened.size(), 1);
+  QCOMPARE(hermes::ui::MediaPathFromHref(opened.front()), report);
 }
 
 QTEST_MAIN(ChatViewTest)

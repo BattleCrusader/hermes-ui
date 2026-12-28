@@ -129,6 +129,7 @@ class PreferencesTest : public QObject {
   void applyEmitsTheSelectedRoute();
   void composerControlsExposeTheSameRoute();
   void composerStretchesAndGrowsWithMultilineInput();
+  void composerCapsHeightAndScrollsLongPrompt();
   void composerHistoryBrowsesAndRestoresDraft();
   void composerHistorySkipsControlFramesAndUnwrapsSteers();
   void composerTokenMeterFormatsContextUsage();
@@ -232,11 +233,12 @@ void PreferencesTest::attachmentAttachRpcMatchesMediaType() {
   QCOMPARE(AttachmentRetryMethod(QStringLiteral("pdf.attach")),
            QStringLiteral("file.attach"));
   QVERIFY(AttachmentRetryMethod(QStringLiteral("image.attach")).isEmpty());
-  QCOMPARE(ComposePromptWithAttachmentRefs(
-               QStringLiteral("summarize"),
-               QStringList{QStringLiteral("@file:a"), QString(),
-                           QStringLiteral("@file:b"), QStringLiteral("@file:a")}),
-           QStringLiteral("@file:a\n@file:b\n\nsummarize"));
+  QCOMPARE(
+      ComposePromptWithAttachmentRefs(
+          QStringLiteral("summarize"),
+          QStringList{QStringLiteral("@file:a"), QString(),
+                      QStringLiteral("@file:b"), QStringLiteral("@file:a")}),
+      QStringLiteral("@file:a\n@file:b\n\nsummarize"));
   QCOMPARE(ComposePromptWithAttachmentRefs(
                QString(), QStringList{QStringLiteral("@file:a")}),
            QStringLiteral("@file:a"));
@@ -260,11 +262,10 @@ void PreferencesTest::visibleUserPromptStripsAttachmentTransport() {
                               "warning tail")),
            QStringLiteral("keep this"));
   // A ref in prose is user-authored and stays; so does indented text.
-  QCOMPARE(hermes::ui::VisibleUserPromptText(
-               QStringLiteral("look at @file:foo.ts")),
-           QStringLiteral("look at @file:foo.ts"));
-  QCOMPARE(hermes::ui::VisibleUserPromptText(
-               QStringLiteral("  @file:foo.ts")),
+  QCOMPARE(
+      hermes::ui::VisibleUserPromptText(QStringLiteral("look at @file:foo.ts")),
+      QStringLiteral("look at @file:foo.ts"));
+  QCOMPARE(hermes::ui::VisibleUserPromptText(QStringLiteral("  @file:foo.ts")),
            QStringLiteral("  @file:foo.ts"));
 }
 
@@ -472,6 +473,51 @@ void PreferencesTest::composerStretchesAndGrowsWithMultilineInput() {
   QCOMPARE(composer.height(), default_height);
 }
 
+void PreferencesTest::composerCapsHeightAndScrollsLongPrompt() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  QWidget host;
+  host.resize(900, 700);
+  auto* composer = new hermes::ui::Composer(theme, &host);
+  composer->setGeometry(0, 0, 900, composer->height());
+  host.show();
+  QCoreApplication::processEvents();
+
+  auto* editor =
+      composer->findChild<QTextEdit*>(QStringLiteral("composerEditor"));
+  QVERIFY(editor != nullptr);
+  const int default_composer_height = composer->height();
+  const int default_editor_height = editor->height();
+
+  // Comfortably more lines than fit under the cap (40% of the 700px host).
+  QString prompt;
+  for (int i = 0; i < 60; ++i) {
+    prompt += QStringLiteral("line %1 of a very long prompt\n").arg(i);
+  }
+  composer->SetText(prompt);
+  QCoreApplication::processEvents();
+
+  // The field stops at the cap, the composer stops with it, and the rest of
+  // the prompt is reachable through a vertical scrollbar instead of pushing
+  // the composer past the window.
+  QCOMPARE(editor->height(), 280);
+  QCOMPARE(composer->height(),
+           default_composer_height + (280 - default_editor_height));
+  QVERIFY(editor->verticalScrollBar()->isVisible());
+  QVERIFY(editor->verticalScrollBar()->maximum() > 0);
+  QVERIFY(editor->document()->size().height() > editor->height());
+  editor->verticalScrollBar()->setValue(editor->verticalScrollBar()->maximum());
+  QCOMPARE(editor->verticalScrollBar()->value(),
+           editor->verticalScrollBar()->maximum());
+
+  // A short draft drops the scrollbar and shrinks back to one row.
+  composer->SetText(QStringLiteral("short prompt"));
+  QCoreApplication::processEvents();
+  QCOMPARE(editor->height(), default_editor_height);
+  QCOMPARE(composer->height(), default_composer_height);
+  QVERIFY(!editor->verticalScrollBar()->isVisible());
+  QCOMPARE(editor->verticalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+}
+
 void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {
   hermes::ui::Theme theme = hermes::ui::Theme::Light();
   hermes::ui::Composer composer(theme);
@@ -535,8 +581,8 @@ void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {
   // A streaming reply refreshes the transcript history while the user is
   // browsing. The cursor must follow the same prompt, not snap back to the
   // newest entry on every update.
-  composer.SetHistory({QStringLiteral("newest prompt"),
-                       QStringLiteral("older prompt")});
+  composer.SetHistory(
+      {QStringLiteral("newest prompt"), QStringLiteral("older prompt")});
   composer.SetText(QStringLiteral("draft text"));
   editor->moveCursor(QTextCursor::Start);
   QTest::keyClick(editor, Qt::Key_Up);
@@ -555,8 +601,8 @@ void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {
 
   // Submitting clears the browse position, so the next Up starts at the
   // newest entry rather than resuming mid-history.
-  composer.SetHistory({QStringLiteral("newest prompt"),
-                       QStringLiteral("older prompt")});
+  composer.SetHistory(
+      {QStringLiteral("newest prompt"), QStringLiteral("older prompt")});
   composer.SetText(QStringLiteral("draft text"));
   editor->moveCursor(QTextCursor::Start);
   QTest::keyClick(editor, Qt::Key_Up);
@@ -621,14 +667,12 @@ void PreferencesTest::composerHistorySkipsControlFramesAndUnwrapsSteers() {
   // Persistent recall is fenced by profile + session. A prompt from another
   // chat must never appear just because it was typed under the same profile.
   QHash<QString, QStringList> persisted;
-  persisted.insert(
-      hermes::ui::ComposerHistoryScopeKey(QStringLiteral("ceo"),
-                                          QStringLiteral("session-a")),
-      {QStringLiteral("older prompt from this chat")});
-  persisted.insert(
-      hermes::ui::ComposerHistoryScopeKey(QStringLiteral("ceo"),
-                                          QStringLiteral("session-b")),
-      {QStringLiteral("from another session")});
+  persisted.insert(hermes::ui::ComposerHistoryScopeKey(
+                       QStringLiteral("ceo"), QStringLiteral("session-a")),
+                   {QStringLiteral("older prompt from this chat")});
+  persisted.insert(hermes::ui::ComposerHistoryScopeKey(
+                       QStringLiteral("ceo"), QStringLiteral("session-b")),
+                   {QStringLiteral("from another session")});
 
   // A fresh chat has nothing to recall until it has its own prompts.
   QVERIFY(hermes::ui::BuildComposerHistory(
@@ -647,8 +691,7 @@ void PreferencesTest::composerHistorySkipsControlFramesAndUnwrapsSteers() {
       hermes::ui::ComposerHistoryScopeKey(QStringLiteral("ceo"),
                                           QStringLiteral("session-a")));
   QCOMPARE(built,
-           QStringList({QStringLiteral("/new"),
-                        QStringLiteral("newest prompt"),
+           QStringList({QStringLiteral("/new"), QStringLiteral("newest prompt"),
                         QStringLiteral("older prompt"),
                         QStringLiteral("oldest prompt"),
                         QStringLiteral("older prompt from this chat")}));
@@ -2115,8 +2158,8 @@ void PreferencesTest::rightRailBrowsesGeneratedArtifactVersions() {
   QVERIFY(QGuiApplication::clipboard()->text().contains(
       QStringLiteral("third version")));
 
-  auto* project = rail.findChild<QPushButton*>(
-      QStringLiteral("rightRailArtifactProject"));
+  auto* project =
+      rail.findChild<QPushButton*>(QStringLiteral("rightRailArtifactProject"));
   QVERIFY(project != nullptr);
   QVERIFY(project->isVisible());
   QVERIFY(project->text().contains(QStringLiteral("Demo project")));
@@ -2835,10 +2878,10 @@ void PreferencesTest::modelVisibilityRefreshRebuildsInPlace() {
   QCOMPARE(status->text(), QStringLiteral("2 providers \u00b7 4 models"));
   QVERIFY(dialog->findChild<QCheckBox*>(
               QStringLiteral("modelVisibilityProvider_p2")) != nullptr);
-  QCOMPARE(dialog->findChild<QCheckBox*>(
-               QStringLiteral("modelVisibility_p1_m2"))
-               ->checkState(),
-           Qt::Unchecked);
+  QCOMPARE(
+      dialog->findChild<QCheckBox*>(QStringLiteral("modelVisibility_p1_m2"))
+          ->checkState(),
+      Qt::Unchecked);
 
   // An answer to an older read must not clear the wait for the newer one.
   refreshed = false;
@@ -2869,8 +2912,8 @@ void PreferencesTest::projectsParseListTreeAndMutators() {
   using hermes::ui::ProjectEntryAction;
   using hermes::ui::ProjectGitRepositories;
   using hermes::ui::ProjectListNodes;
-  using hermes::ui::ProjectsState;
   using hermes::ui::ProjectOwnerForPath;
+  using hermes::ui::ProjectsState;
   using hermes::ui::ProjectWorkingDirectory;
   using hermes::ui::RecencyOrderedSessionIds;
   using hermes::ui::ReconcileProjectSessionOwnership;
@@ -3081,16 +3124,15 @@ void PreferencesTest::projectsParseListTreeAndMutators() {
   parent.name = QStringLiteral("Parent");
   parent.primary_path = QStringLiteral("/work");
   parent.created_at = 100;
-  parent.folders = {{QStringLiteral("/work"), QStringLiteral("Parent"), true},
-                    {QStringLiteral("/work/app"), QStringLiteral("App"),
-                     false}};
+  parent.folders = {
+      {QStringLiteral("/work"), QStringLiteral("Parent"), true},
+      {QStringLiteral("/work/app"), QStringLiteral("App"), false}};
   hermes::ui::ProjectInfo child;
   child.id = QStringLiteral("child");
   child.name = QStringLiteral("App");
   child.primary_path = QStringLiteral("/work/app");
   child.created_at = 200;
-  child.folders = {
-      {QStringLiteral("/work/app"), QStringLiteral("App"), true}};
+  child.folders = {{QStringLiteral("/work/app"), QStringLiteral("App"), true}};
   nested.projects = {parent, child};
   hermes::ui::ProjectNode parent_node;
   parent_node.id = parent.id;
@@ -3166,8 +3208,8 @@ void PreferencesTest::projectsParseListTreeAndMutators() {
   work_chat.cwd = QStringLiteral("/work/project");
   work_chat.message_count = 3;
   work_chat.project_id = lotto.id;
-  ReconcileProjectSessionOwnership(
-      &tagged, {lotto_chat, work_chat}, QStringLiteral("other"));
+  ReconcileProjectSessionOwnership(&tagged, {lotto_chat, work_chat},
+                                   QStringLiteral("other"));
   QCOMPARE(tagged.tree[0].session_ids,
            (QStringList{QStringLiteral("lotto-chat")}));
   QCOMPARE(tagged.tree[0].session_count, 1);
@@ -3256,13 +3298,12 @@ void PreferencesTest::promptHistorySendsLocalAndServerQueuesAsNewPrompts() {
 
   QString injected;
   hermes::ui::PromptHistoryDialog::ActionDone finish_local;
-  dialog.on_send_local =
-      [&injected, &finish_local](
-          const QString& text,
-          hermes::ui::PromptHistoryDialog::ActionDone done) {
-        injected = text;
-        finish_local = std::move(done);
-      };
+  dialog.on_send_local = [&injected, &finish_local](
+                             const QString& text,
+                             hermes::ui::PromptHistoryDialog::ActionDone done) {
+    injected = text;
+    finish_local = std::move(done);
+  };
 
   list->setCurrentRow(0);
   QVERIFY(inject->isVisible());
@@ -3337,11 +3378,11 @@ void PreferencesTest::promptHistorySendsLocalAndServerQueuesAsNewPrompts() {
   late->show();
   QTest::qWait(10);
   hermes::ui::PromptHistoryDialog::ActionDone finish_late;
-  late->on_send_local =
-      [&finish_late](const QString&,
-                     hermes::ui::PromptHistoryDialog::ActionDone done) {
-        finish_late = std::move(done);
-      };
+  late->on_send_local = [&finish_late](
+                            const QString&,
+                            hermes::ui::PromptHistoryDialog::ActionDone done) {
+    finish_late = std::move(done);
+  };
   auto* late_list =
       late->findChild<QListWidget*>(QStringLiteral("queuedPromptList"));
   auto* late_inject =
@@ -3435,10 +3476,9 @@ void PreferencesTest::promptHistoryShowsAndRerunsBackgroundTasks() {
   QVERIFY(rerun != nullptr);
   QCOMPARE(list->count(), 3);
   QVERIFY(list->item(0)->text().startsWith(QStringLiteral("BTW running ·")));
-  QVERIFY(list->item(1)->text().startsWith(
-      QStringLiteral("Background ·")));
-  QVERIFY(list->item(2)->text().startsWith(
-      QStringLiteral("Background failed ·")));
+  QVERIFY(list->item(1)->text().startsWith(QStringLiteral("Background ·")));
+  QVERIFY(
+      list->item(2)->text().startsWith(QStringLiteral("Background failed ·")));
 
   list->setCurrentRow(0);
   QVERIFY(output->isVisible());
@@ -3707,8 +3747,7 @@ void PreferencesTest::projectDialogEditsCreateAndDisplayFields() {
   edit.AddFolderPath(edit_extra);
   QCOMPARE(edit.folders().size(), 2);
   QVERIFY(edit.folders().contains(edit_extra));
-  QCOMPARE(edit.original_folders(),
-           QStringList{QStringLiteral("/code/alpha")});
+  QCOMPARE(edit.original_folders(), QStringList{QStringLiteral("/code/alpha")});
 }
 
 void PreferencesTest::
@@ -4732,8 +4771,7 @@ void PreferencesTest::historyHydratesAndPreservesDisplayReasoning() {
   projected.raw_text.clear();
   std::vector<ChatMessage> projected_rows{projected};
   PreserveLiveAssistant(&projected_rows, {projected, completed});
-  QCOMPARE(projected_rows.front().raw_text,
-           QStringLiteral("Final answer."));
+  QCOMPARE(projected_rows.front().raw_text, QStringLiteral("Final answer."));
 
   // If a newer prompt has already reached history, insert the completed
   // answer before it rather than appending it to the wrong turn.
@@ -4934,8 +4972,8 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
   };
 
   QVERIFY(write_file(QStringLiteral("note.txt"), QStringLiteral("note")));
-  QVERIFY(write_file(QStringLiteral("commit-me.txt"),
-                     QStringLiteral("commit me")));
+  QVERIFY(
+      write_file(QStringLiteral("commit-me.txt"), QStringLiteral("commit me")));
   QVERIFY(write_file(QStringLiteral("tracked.txt"),
                      QStringLiteral("modified content")));
   QDir(root).mkpath(QStringLiteral("logs"));
@@ -4961,12 +4999,12 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
       QStringLiteral("rightRailGitChangePath"), QStringLiteral("tracked.txt"));
   QTRY_VERIFY(tracked_path != nullptr);
   tracked_path->click();
-  QTRY_VERIFY(diff_view->toPlainText().contains(
-      QStringLiteral("-initial content")));
-  QVERIFY(diff_view->toPlainText().contains(
-      QStringLiteral("+modified content")));
-  QPushButton* note_path = git_button(
-      QStringLiteral("rightRailGitChangePath"), QStringLiteral("note.txt"));
+  QTRY_VERIFY(
+      diff_view->toPlainText().contains(QStringLiteral("-initial content")));
+  QVERIFY(
+      diff_view->toPlainText().contains(QStringLiteral("+modified content")));
+  QPushButton* note_path = git_button(QStringLiteral("rightRailGitChangePath"),
+                                      QStringLiteral("note.txt"));
   QTRY_VERIFY(note_path != nullptr);
   note_path->click();
   QTRY_VERIFY(diff_view->toPlainText().contains(QStringLiteral("+note")));
@@ -4983,7 +5021,7 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
   QTRY_VERIFY(!diff_view->isVisible());
 
   QPushButton* stage_note = git_button(QStringLiteral("rightRailGitStage"),
-                                      QStringLiteral("note.txt"));
+                                       QStringLiteral("note.txt"));
   QTRY_VERIFY(stage_note != nullptr);
   stage_note->click();
   QTRY_VERIFY(git_button(QStringLiteral("rightRailGitUnstage"),
@@ -4999,7 +5037,7 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
   staged_note_path->click();
   QTRY_VERIFY(diff_view->toPlainText().contains(QStringLiteral("+note")));
   QPushButton* unstage_note = git_button(QStringLiteral("rightRailGitUnstage"),
-                                        QStringLiteral("note.txt"));
+                                         QStringLiteral("note.txt"));
   QVERIFY(unstage_note != nullptr);
   unstage_note->click();
   QTRY_VERIFY(git_button(QStringLiteral("rightRailGitStage"),
@@ -5009,8 +5047,8 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
                   &staged));
   QVERIFY(!staged.contains(QStringLiteral("note.txt")));
 
-  auto* ignore_input = rail.findChild<QLineEdit*>(
-      QStringLiteral("rightRailGitIgnoreInput"));
+  auto* ignore_input =
+      rail.findChild<QLineEdit*>(QStringLiteral("rightRailGitIgnoreInput"));
   auto* ignore_add =
       rail.findChild<QPushButton*>(QStringLiteral("rightRailGitIgnoreAdd"));
   QVERIFY(ignore_input != nullptr);
@@ -5037,7 +5075,7 @@ void PreferencesTest::rightRailStagesUnstagesAndIgnoresFiles() {
   QTRY_VERIFY(has_git_path(QStringLiteral("note.txt")));
 
   QPushButton* stage_commit = git_button(QStringLiteral("rightRailGitStage"),
-                                        QStringLiteral("commit-me.txt"));
+                                         QStringLiteral("commit-me.txt"));
   QTRY_VERIFY(stage_commit != nullptr);
   stage_commit->click();
   QTRY_VERIFY(git_button(QStringLiteral("rightRailGitUnstage"),
@@ -5522,8 +5560,8 @@ void PreferencesTest::backgroundTurnCompletionQueuesOneNoticePerTurn() {
   snapshot.running_session_id = QStringLiteral("session-b");
   QVERIFY(CompletionNoticeIsCurrent(snapshot, second, second.created_ms));
   // A notice held behind a modal or an event-loop stall is no longer news.
-  QVERIFY(!CompletionNoticeIsCurrent(snapshot, second,
-                                     second.created_ms + 10001));
+  QVERIFY(
+      !CompletionNoticeIsCurrent(snapshot, second, second.created_ms + 10001));
 }
 
 void PreferencesTest::rightRailMultipleProjectGitPanes() {
@@ -5662,9 +5700,8 @@ void PreferencesTest::rightRailMultipleProjectGitPanes() {
   QVERIFY(write_file(first.path(), QStringLiteral("first-change.txt"),
                      QStringLiteral("first change")));
   first_refresh->click();
-  QTRY_VERIFY(
-      repo_has_path(QStringLiteral("rightRailGitRepo_0"),
-                    QStringLiteral("first-change.txt")));
+  QTRY_VERIFY(repo_has_path(QStringLiteral("rightRailGitRepo_0"),
+                            QStringLiteral("first-change.txt")));
   QVERIFY(!repo_has_path(QStringLiteral("rightRailGitRepo_1"),
                          QStringLiteral("first-change.txt")));
   auto* first_stage_all =
@@ -5690,9 +5727,8 @@ void PreferencesTest::rightRailMultipleProjectGitPanes() {
   QVERIFY(write_file(second.path(), QStringLiteral("repo-two.txt"),
                      QStringLiteral("second repo change")));
   second_refresh->click();
-  QTRY_VERIFY(
-      repo_has_path(QStringLiteral("rightRailGitRepo_1"),
-                    QStringLiteral("repo-two.txt")));
+  QTRY_VERIFY(repo_has_path(QStringLiteral("rightRailGitRepo_1"),
+                            QStringLiteral("repo-two.txt")));
   QTRY_VERIFY(second_generate->isEnabled());
   second_generate->click();
   QTRY_VERIFY(generated_diff.contains(QStringLiteral("repo-two.txt")));

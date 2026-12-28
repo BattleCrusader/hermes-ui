@@ -135,6 +135,10 @@ class ChatView : public QScrollArea {
   // Test seam: how many messages the last paintEvent drew. A full-widget
   // update on a long transcript must still paint only the visible band.
   int LastPaintedMessageCountForTest() const;
+  // Test seam: how many selection highlight rectangles the last paintEvent
+  // drew. A selection that exists in state but paints nothing looks to the
+  // reader like text that cannot be selected at all.
+  int LastPaintedSelectionRectCountForTest() const;
   // Test seam: the actual highlight rectangles painted for the current text
   // selection. Wrapped and multi-paragraph documents must contribute one rect
   // per selected visual line.

@@ -67,6 +67,7 @@
 #include "src/gateway_protocol.h"
 #include "src/input_cache.h"
 #include "src/kanban_view.h"
+#include "src/markdown.h"
 #include "src/model_visibility.h"
 #include "src/native_prefs.h"
 #include "src/notification_prefs.h"
@@ -485,6 +486,8 @@ void MainWindow::BuildUi() {
         SetRightRailEnabled(true);
         right_rail_->PreviewGeneratedText(text, language);
       });
+  chat_view_->SetOpenUrlHandler(
+      [this](const QString& url) { OpenTranscriptUrl(url); });
   chat_layout->addWidget(chat_view_, 1);
 
   // Workspace pages share the chat column: the desktop mounts them inside the
@@ -4919,6 +4922,22 @@ void MainWindow::SetRightRailEnabled(bool visible) {
   }
   ApplyPaneLayout(true);
   PersistPaneLayout();
+}
+
+void MainWindow::OpenTranscriptUrl(const QString& url) {
+  const QString media_path = MediaPathFromHref(url);
+  if (!media_path.isEmpty()) {
+    if (!QFileInfo::exists(media_path)) {
+      status_bar_->ShowTransient(
+          QStringLiteral("File not found: %1").arg(media_path));
+      return;
+    }
+    // A delivered file opens with whatever the desktop associates with its
+    // type, the same as double-clicking it in Finder.
+    QDesktopServices::openUrl(QUrl::fromLocalFile(media_path));
+    return;
+  }
+  QDesktopServices::openUrl(QUrl(url));
 }
 
 void MainWindow::ApplyPaneLayout(bool restore_widths) {

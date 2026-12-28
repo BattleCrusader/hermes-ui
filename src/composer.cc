@@ -53,6 +53,7 @@ namespace {
 
 constexpr int kSendSize = 26;
 constexpr int kEditorHeight = 40;
+constexpr int kEditorMaxHeight = 288;  // 18rem, the desktop input ceiling
 constexpr int kComposerHeight = 116;
 
 QString CssColor(const QColor& color) {
@@ -277,10 +278,10 @@ void SyncVisibilityHeader(const VisibilityGroup& group) {
       ++checked;
     }
   }
-  const Qt::CheckState state =
-      checked == 0 ? Qt::Unchecked
-      : checked == static_cast<int>(group.boxes.size()) ? Qt::Checked
-                                                        : Qt::PartiallyChecked;
+  const Qt::CheckState state = checked == 0 ? Qt::Unchecked
+                               : checked == static_cast<int>(group.boxes.size())
+                                   ? Qt::Checked
+                                   : Qt::PartiallyChecked;
   if (group.header->checkState() != state) {
     group.header->setCheckState(state);
   }
@@ -742,8 +743,7 @@ void Composer::StyleCompletionMenu(QListWidget* menu) {
           "QListWidget::item:selected { background: %4; color: %2; }")
           .arg(surface.name(QColor::HexArgb),
                theme_.foreground.name(QColor::HexArgb),
-               border.name(QColor::HexArgb),
-               selected.name(QColor::HexArgb)));
+               border.name(QColor::HexArgb), selected.name(QColor::HexArgb)));
   // The tool window has no parent surface behind it; without an explicit
   // opaque palette the platform can paint the list viewport through.
   QPalette palette = menu->palette();
@@ -783,8 +783,7 @@ void Composer::UpdateMentionMenu() {
   // path (`/work/src`) from being mistaken for a second trigger, and leaves
   // prose such as `and/or`, `http://`, or `(@name` untouched.
   int trigger_position = before.size();
-  while (trigger_position > 0 &&
-         !before.at(trigger_position - 1).isSpace()) {
+  while (trigger_position > 0 && !before.at(trigger_position - 1).isSpace()) {
     --trigger_position;
   }
   if (trigger_position >= before.size()) {
@@ -811,8 +810,8 @@ void Composer::UpdateMentionMenu() {
   }
   const QString after_trigger = token.mid(1);
   const int separator = after_trigger.lastIndexOf(QLatin1Char('/'));
-  const QString prefix = separator >= 0 ? after_trigger.mid(separator + 1)
-                                        : after_trigger;
+  const QString prefix =
+      separator >= 0 ? after_trigger.mid(separator + 1) : after_trigger;
   QString directory_part;
   if (trigger == QLatin1Char('/')) {
     // The sigil is the path's first slash, so keep it when resolving an
@@ -1146,8 +1145,17 @@ void Composer::UpdateEditorStyle() {
   palette.setColor(QPalette::Base, Qt::transparent);
   editor_->setPalette(palette);
   editor_->setStyleSheet(
-      QStringLiteral("QTextEdit { background: transparent; border: "
-                     "none; padding: 0px; color: %1; }")
+      QStringLiteral(
+          "QTextEdit { background: transparent; border: none; padding: 0px; "
+          "color: %1; }"
+          "QScrollBar:vertical { background: transparent; width: 10px; "
+          "margin: 4px 2px 4px 0px; }"
+          "QScrollBar::handle:vertical { background: rgba(127,127,127,0.30); "
+          "border-radius: 3px; min-height: 24px; }"
+          "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical "
+          "{ height: 0; }"
+          "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical "
+          "{ background: transparent; }")
           .arg(theme_.foreground.name()));
 }
 
@@ -1541,6 +1549,19 @@ void Composer::LayoutEditor() {
   }
 }
 
+int Composer::EditorMaxHeight() const {
+  // 40dvh of the window, not of the immediate parent: the composer is wrapped
+  // in a host widget whose height tracks the composer itself, so measuring
+  // that host would cap the field at a couple of lines.
+  const QWidget* top = window();
+  // A composer shown on its own (tests, previews) is its own window: its own
+  // height is the field, not the viewport, so fall back to the 18rem cap.
+  const int viewport = (top != nullptr && top != this) ? top->height() : 0;
+  const int dynamic =
+      viewport > 0 ? viewport * 2 / 5 : kEditorMaxHeight;  // 40dvh
+  return std::max(kEditorHeight, std::min(kEditorMaxHeight, dynamic));
+}
+
 void Composer::UpdateEditorHeight() {
   if (editor_ == nullptr || height_syncing_) {
     return;
@@ -1549,8 +1570,20 @@ void Composer::UpdateEditorHeight() {
   // starts one row tall and expands upward with the composer card; the action
   // row stays pinned to the bottom.
   const qreal document_height = editor_->document()->size().height();
-  const int wanted =
+  const int measured =
       std::max(kEditorHeight, static_cast<int>(std::ceil(document_height)) + 4);
+  const int cap = EditorMaxHeight();
+  const int wanted = std::min(measured, cap);
+  // Past the cap the field scrolls instead of growing: without this a long
+  // prompt pushed the composer past the window and its end could not be seen
+  // (the editor's vertical scrollbar was forced off). Mirrors the desktop's
+  // overflow-y-auto input.
+  const bool scrolls = measured > cap;
+  if (scrolls != editor_scrolls_) {
+    editor_scrolls_ = scrolls;
+    editor_->setVerticalScrollBarPolicy(scrolls ? Qt::ScrollBarAsNeeded
+                                                : Qt::ScrollBarAlwaysOff);
+  }
   if (wanted == editor_height_) {
     return;
   }
@@ -1953,8 +1986,8 @@ bool Composer::eventFilter(QObject* watched, QEvent* event) {
       const Qt::KeyboardModifiers key_modifiers = key_event->modifiers();
       const bool paste_candidate =
           (key_event->key() == Qt::Key_V &&
-           (key_modifiers & (Qt::ControlModifier | Qt::MetaModifier |
-                             Qt::AltModifier)) != 0) ||
+           (key_modifiers &
+            (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier)) != 0) ||
           (key_event->key() == Qt::Key_Insert &&
            (key_modifiers & Qt::ShiftModifier) != 0);
       if (paste_candidate && key_event->matches(QKeySequence::Paste)) {
@@ -2011,9 +2044,8 @@ bool Composer::eventFilter(QObject* watched, QEvent* event) {
           editor_->moveCursor(QTextCursor::End);
           return true;
         }
-        if (!cursor.hasSelection() &&
-            key_event->key() == Qt::Key_Down && history_cursor_ >= 0 &&
-            cursor.atEnd()) {
+        if (!cursor.hasSelection() && key_event->key() == Qt::Key_Down &&
+            history_cursor_ >= 0 && cursor.atEnd()) {
           if (history_cursor_ > 0) {
             --history_cursor_;
             SetText(history_.at(history_cursor_));

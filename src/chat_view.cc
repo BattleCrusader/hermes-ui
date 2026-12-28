@@ -717,6 +717,9 @@ class TranscriptWidget : public QWidget {
   void SetCodeFontScale(double scale);
   bool IsCaretAnimatingForTest() const;
   int LastPaintedMessageCountForTest() const { return painted_message_count_; }
+  int LastPaintedSelectionRectCountForTest() const {
+    return painted_selection_rect_count_;
+  }
   int LastReusedMessageCountForTest() const;
   int LastSelectableRunsRebuiltMessagesForTest() const;
 
@@ -949,6 +952,7 @@ class TranscriptWidget : public QWidget {
   // Messages painted by the last paintEvent; a regression seam for the
   // visible-band clip (a full-widget update once painted the whole session).
   mutable int painted_message_count_ = 0;
+  mutable int painted_selection_rect_count_ = 0;
   qreal content_max_width_ = kMaxContentWidth;
   bool show_timestamps_ = true;
   bool reasoning_collapsed_ = true;
@@ -1265,6 +1269,12 @@ TranscriptWidget::SelectableRuns() const {
       add_plain(message.reaction_footer, message.reaction_text,
                 theme_.UiFont(10, QFont::Normal),
                 Qt::AlignRight | Qt::AlignVCenter);
+      // Every message must record its run offset, user and system ones
+      // included: the incremental cache slices `runs` by these offsets, so a
+      // skipped entry makes it truncate at the wrong index and re-append runs
+      // that are already there (duplicating them and breaking the sorted
+      // order PaintSelection's band search relies on).
+      selectable_runs_message_offsets_.push_back(runs.size());
       continue;
     }
 
@@ -1404,6 +1414,16 @@ TranscriptWidget::SelectableRuns() const {
       }
     }
 
+    if (message.source.duration_secs >= 0 && !message.action_row.isNull()) {
+      // The painted action row carries the turn duration; it is text on the
+      // transcript like the rest of the row, so it must select and copy too.
+      add_plain(QRectF(message.action_row.left(), message.action_row.top(), 72,
+                       message.action_row.height()),
+                QStringLiteral("⏱ %1").arg(
+                    FormatTurnDuration(message.source.duration_secs)),
+                theme_.UiFont(10, QFont::Normal),
+                Qt::AlignLeft | Qt::AlignVCenter);
+    }
     add_plain(message.reaction_footer, message.reaction_text,
               theme_.UiFont(10, QFont::Normal),
               Qt::AlignRight | Qt::AlignVCenter);
@@ -1448,10 +1468,67 @@ int TranscriptWidget::DocumentOffsetAt(const QTextDocument& document,
   const qreal height = std::max<qreal>(1, document.size().height());
   const QPointF hit(std::clamp(local.x(), qreal(0), width - 1),
                     std::clamp(local.y(), qreal(0), height - 1));
-  int offset = document.documentLayout()->hitTest(hit, Qt::FuzzyHit);
-  if (offset < 0) {
-    offset = local.y() < 0 ? 0 : document.characterCount() - 1;
+  // Walk the document's blocks instead of calling
+  // QTextDocumentLayout::hitTest(). Qt's table hit test finds the cell under
+  // the pointer but reports that cell's block start for almost every point
+  // inside it, so text in a table could not be selected past the first cell.
+  // blockBoundingRect() is table-aware and every cell owns its own blocks, so
+  // this path works the same for prose, code and table cells.
+  const QAbstractTextDocumentLayout* layout = document.documentLayout();
+  if (layout == nullptr) {
+    return 0;
   }
+  QTextBlock best;
+  QRectF best_rect;
+  qreal best_score = std::numeric_limits<qreal>::max();
+  for (QTextBlock block = document.begin(); block.isValid();
+       block = block.next()) {
+    if (block.length() <= 1) {
+      continue;
+    }
+    const QTextLayout* block_layout = block.layout();
+    if (block_layout == nullptr || block_layout->lineCount() == 0) {
+      continue;
+    }
+    const QRectF rect = layout->blockBoundingRect(block);
+    const qreal dx =
+        hit.x() < rect.left()
+            ? rect.left() - hit.x()
+            : (hit.x() > rect.right() ? hit.x() - rect.right() : 0);
+    const qreal dy =
+        hit.y() < rect.top()
+            ? rect.top() - hit.y()
+            : (hit.y() > rect.bottom() ? hit.y() - rect.bottom() : 0);
+    const qreal score = dy * 8 + dx;
+    if (score < best_score) {
+      best_score = score;
+      best = block;
+      best_rect = rect;
+    }
+  }
+  if (!best.isValid()) {
+    return 0;
+  }
+  const QTextLayout* block_layout = best.layout();
+  const qreal block_y = hit.y() - best_rect.top();
+  QTextLine line = block_layout->lineAt(0);
+  qreal line_distance = std::numeric_limits<qreal>::max();
+  for (int index = 0; index < block_layout->lineCount(); ++index) {
+    const QTextLine candidate = block_layout->lineAt(index);
+    const qreal top = candidate.y();
+    const qreal bottom = top + candidate.height();
+    const qreal distance = block_y < top
+                               ? top - block_y
+                               : (block_y > bottom ? block_y - bottom : 0);
+    if (distance < line_distance) {
+      line_distance = distance;
+      line = candidate;
+    }
+  }
+  // QTextLine::xToCursor() works in block coordinates, the same space as
+  // cursorToX(), and already includes the line's textStart().
+  const int offset =
+      best.position() + line.xToCursor(hit.x() - best_rect.left());
   return std::clamp(offset, 0, document.characterCount() - 1);
 }
 
@@ -1627,6 +1704,11 @@ QString TranscriptWidget::LinkAt(const QPointF& position) const {
   if (IsExternalUrl(href)) {
     return href.trimmed();
   }
+  // A `MEDIA:` delivery tag renders as a `#media:` anchor: it names a file on
+  // this machine, not an in-app reference, so the click follows it.
+  if (!MediaPathFromHref(href).isEmpty()) {
+    return href.trimmed();
+  }
   // The renderer linkifies bare URLs for markdown links and GFM literals, but
   // a transcript built before that still holds the URL as plain text: follow it
   // from the text itself so old conversations are clickable too.
@@ -1645,6 +1727,13 @@ void TranscriptWidget::OpenLink(const QString& url) {
     open_url_handler_(url);
     return;
   }
+  const QString media_path = MediaPathFromHref(url);
+  if (!media_path.isEmpty()) {
+    // A detached window has no preview rail: hand the delivered file to the
+    // OS handler, the same fallback the shell uses for un-previewable files.
+    QDesktopServices::openUrl(QUrl::fromLocalFile(media_path));
+    return;
+  }
   // Hands the URL to the default browser's front-most window; the app never
   // spawns its own window, so the reader stays in one place.
   QDesktopServices::openUrl(QUrl(url));
@@ -1658,12 +1747,38 @@ QString TranscriptWidget::DocumentRange(const QTextDocument& document,
   if (end < start) {
     std::swap(start, end);
   }
-  QTextCursor cursor(const_cast<QTextDocument*>(&document));
-  cursor.setPosition(start);
-  cursor.setPosition(end, QTextCursor::KeepAnchor);
-  QString text = cursor.selectedText();
-  text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
-  text.replace(QChar::LineSeparator, QLatin1Char('\n'));
+  // Walk the blocks instead of taking QTextCursor::selectedText(): across
+  // table cells Qt hands back the boundary markers U+FDD0/U+FDD1 for ranges
+  // that cover whole cells and nothing at all for ranges that end inside them
+  // (or start inside them), so a copied table came out as one run-on word.
+  // One line per block keeps prose identical and puts each table cell on its
+  // own line.
+  QString text;
+  for (QTextBlock block = document.findBlock(start); block.isValid();
+       block = block.next()) {
+    if (block.position() > end) {
+      break;
+    }
+    const int block_start = block.position();
+    const int block_length = std::max(0, block.length() - 1);
+    const int from = std::clamp(start - block_start, 0, block_length);
+    const int to = std::clamp(end - block_start, 0, block_length);
+    if (to <= from) {
+      continue;
+    }
+    QString piece = block.text().mid(from, to - from);
+    piece.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    piece.replace(QChar::LineSeparator, QLatin1Char('\n'));
+    piece.replace(QChar(0xFDD0), QLatin1Char('\n'));
+    piece.remove(QChar(0xFDD1));
+    if (piece.isEmpty()) {
+      continue;
+    }
+    if (!text.isEmpty()) {
+      text += QLatin1Char('\n');
+    }
+    text += piece;
+  }
   return text;
 }
 
@@ -1937,6 +2052,7 @@ void TranscriptWidget::PaintSelection(QPainter& painter) {
   if (rects.empty()) {
     return;
   }
+  painted_selection_rect_count_ = static_cast<int>(rects.size());
   QColor wash = theme_.accent;
   wash.setAlpha(80);
   painter.save();
@@ -2041,8 +2157,9 @@ void TranscriptWidget::mouseMoveEvent(QMouseEvent* event) {
       setCursor(Qt::PointingHandCursor);
     }
   }
+  const QString link_target = MediaPathFromHref(link);
   const QString tooltip = !link.isEmpty()
-                              ? link
+                              ? (link_target.isEmpty() ? link : link_target)
                               : (action == QStringLiteral("edit")
                                      ? QStringLiteral("Edit and resend")
                                      : ActionTooltip(action));
@@ -2395,7 +2512,9 @@ void TranscriptWidget::contextMenuEvent(QContextMenuEvent* event) {
   if (open_link != nullptr && chosen == open_link) {
     OpenLink(link);
   } else if (copy_link != nullptr && chosen == copy_link) {
-    QGuiApplication::clipboard()->setText(link);
+    const QString media_path = MediaPathFromHref(link);
+    QGuiApplication::clipboard()->setText(
+        media_path.isEmpty() ? link : media_path);
   } else if (copy_selection != nullptr && chosen == copy_selection) {
     const QString text = SelectedText();
     if (!text.isEmpty()) {
@@ -2544,17 +2663,22 @@ void TranscriptWidget::Rebuild(int reuse_messages, bool preserve_selection) {
   }
 
   const qreal width = std::max<qreal>(320, this->width());
-  const int limit = static_cast<int>(std::min(
-      messages_.size(), snapshot_->messages.size()));
+  const int limit =
+      static_cast<int>(std::min(messages_.size(), snapshot_->messages.size()));
   const int reuse = std::clamp(reuse_messages, 0, limit);
   // Keep the selectable runs for messages that were laid out unchanged. This
   // is the streaming fast path: the transcript can be large while only the
   // tail grows, and rebuilding every run was dominating the paint thread.
+  // One offset is recorded per message with runs built, so the table only
+  // describes `count_` messages when both sizes agree. Treat any mismatch as
+  // a cache miss: slicing `runs` at a stale offset duplicates runs instead of
+  // dropping them and breaks the top-to-bottom order the band search needs.
   const std::size_t runs_reuse =
-      preserve_selection
-          ? std::min({static_cast<std::size_t>(reuse),
-                      selectable_runs_message_count_,
-                      selectable_runs_message_offsets_.size()})
+      preserve_selection &&
+              selectable_runs_message_offsets_.size() ==
+                  static_cast<std::size_t>(selectable_runs_message_count_)
+          ? std::min(static_cast<std::size_t>(reuse),
+                     static_cast<std::size_t>(selectable_runs_message_count_))
           : 0;
   if (runs_reuse > 0) {
     selectable_runs_cache_.resize(
@@ -3140,6 +3264,7 @@ void TranscriptWidget::paintEvent(QPaintEvent* event) {
   painter.setClipRect(visible);
   painter.fillRect(visible, theme_.background);
   painted_message_count_ = 0;
+  painted_selection_rect_count_ = 0;
 
   if (!snapshot_) {
     return;
@@ -4093,6 +4218,12 @@ QRectF ChatView::MessageBodyRectForTest(int message_index) const {
 int ChatView::LastPaintedMessageCountForTest() const {
   return transcript_ == nullptr ? 0
                                 : transcript_->LastPaintedMessageCountForTest();
+}
+
+int ChatView::LastPaintedSelectionRectCountForTest() const {
+  return transcript_ == nullptr
+             ? 0
+             : transcript_->LastPaintedSelectionRectCountForTest();
 }
 
 QString ChatView::HoveredCopyUnitTextForTest() const {

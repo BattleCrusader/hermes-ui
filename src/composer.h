@@ -209,7 +209,13 @@ class Composer : public QWidget {
   QTextEdit* editor_ = nullptr;
   // Height of the text area inside the card. Grows with wrapped content and
   // resets to the one-row default after a submission.
+  // The editor grows with the draft up to this cap (the desktop's
+  // composer-input-max-height: 18rem, or 40% of the host) and then scrolls,
+  // so a long prompt's end stays reachable instead of the field growing past
+  // the window.
+  int EditorMaxHeight() const;
   int editor_height_ = 40;
+  bool editor_scrolls_ = false;
   bool height_syncing_ = false;
   QPushButton* model_button_ = nullptr;
   QPushButton* reasoning_button_ = nullptr;

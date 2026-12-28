@@ -2,8 +2,11 @@
 
 #include "src/markdown.h"
 
+#include <QDir>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringList>  // NOLINT(build/include_order): Qt is an "other library".
+#include <QUrl>
 #include <algorithm>
 #include <vector>
 
@@ -299,6 +302,230 @@ int BareUrlEnd(const QString& text, int start) {
   return end;
 }
 
+// Extensions a reply can deliver with a `MEDIA:` tag (`MEDIA_DELIVERY_EXTS`
+// in gateway/platforms/base.py, mirrored by the desktop's parts.ts). Sorted
+// longest-first so `tiff` is never cut short as `tif`, and used to anchor the
+// end of an unquoted path that may contain interior spaces.
+const QStringList& MediaDeliveryExtensions() {
+  static const QStringList extensions = []() {
+    QStringList list = {QStringLiteral("png"),     QStringLiteral("jpg"),
+                        QStringLiteral("jpeg"),    QStringLiteral("gif"),
+                        QStringLiteral("webp"),    QStringLiteral("bmp"),
+                        QStringLiteral("tiff"),    QStringLiteral("svg"),
+                        QStringLiteral("mp4"),     QStringLiteral("mov"),
+                        QStringLiteral("avi"),     QStringLiteral("mkv"),
+                        QStringLiteral("webm"),    QStringLiteral("3gp"),
+                        QStringLiteral("mp3"),     QStringLiteral("m2a"),
+                        QStringLiteral("wav"),     QStringLiteral("ogg"),
+                        QStringLiteral("opus"),    QStringLiteral("m4a"),
+                        QStringLiteral("flac"),    QStringLiteral("pdf"),
+                        QStringLiteral("docx"),    QStringLiteral("doc"),
+                        QStringLiteral("odt"),     QStringLiteral("rtf"),
+                        QStringLiteral("txt"),     QStringLiteral("md"),
+                        QStringLiteral("epub"),    QStringLiteral("xlsx"),
+                        QStringLiteral("xls"),     QStringLiteral("ods"),
+                        QStringLiteral("csv"),     QStringLiteral("tsv"),
+                        QStringLiteral("json"),    QStringLiteral("xml"),
+                        QStringLiteral("yaml"),    QStringLiteral("yml"),
+                        QStringLiteral("kmz"),     QStringLiteral("kml"),
+                        QStringLiteral("geojson"), QStringLiteral("gpx"),
+                        QStringLiteral("pptx"),    QStringLiteral("ppt"),
+                        QStringLiteral("odp"),     QStringLiteral("key"),
+                        QStringLiteral("zip"),     QStringLiteral("tar"),
+                        QStringLiteral("gz"),      QStringLiteral("tgz"),
+                        QStringLiteral("bz2"),     QStringLiteral("xz"),
+                        QStringLiteral("7z"),      QStringLiteral("rar"),
+                        QStringLiteral("apk"),     QStringLiteral("ipa"),
+                        QStringLiteral("html"),    QStringLiteral("htm")};
+    std::sort(list.begin(), list.end(), [](const QString& a, const QString& b) {
+      return a.size() > b.size();
+    });
+    return list;
+  }();
+  return extensions;
+}
+
+QString MediaFileName(const QString& path) {
+  const QString trimmed = path.trimmed();
+  const int slash = std::max(trimmed.lastIndexOf(QLatin1Char('/')),
+                             trimmed.lastIndexOf(QLatin1Char('\\')));
+  const QString name = trimmed.mid(slash + 1);
+  return name.isEmpty() ? trimmed : name;
+}
+
+QString MediaSuffix(const QString& path) {
+  const QString name = MediaFileName(path);
+  const int dot = name.lastIndexOf(QLatin1Char('.'));
+  if (dot <= 0 || dot == name.size() - 1) {
+    return {};
+  }
+  return name.mid(dot + 1).toLower();
+}
+
+// A capture names a deliverable when it carries a path separator, or a dot
+// with a character after it (`report.md`, `.env`, `../a.png`). Anything else
+// (`...`, a lone quote, a plain English word) stays prose: a dead link for a
+// non-path is worse than no link.
+bool IsPlausibleMediaPath(const QString& value) {
+  if (value.contains(QLatin1Char('/')) || value.contains(QLatin1Char('\\'))) {
+    return true;
+  }
+  for (int index = value.indexOf(QLatin1Char('.'));
+       index >= 0 && index + 1 < value.size();
+       index = value.indexOf(QLatin1Char('.'), index + 1)) {
+    if (value.at(index + 1) != QLatin1Char('.')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+QString MediaKindName(const QString& path) {
+  const QString suffix = MediaSuffix(path);
+  static const QSet<QString> images = {
+      QStringLiteral("bmp"), QStringLiteral("gif"), QStringLiteral("jpeg"),
+      QStringLiteral("jpg"), QStringLiteral("png"), QStringLiteral("svg"),
+      QStringLiteral("webp")};
+  if (images.contains(suffix)) {
+    return QStringLiteral("Image");
+  }
+  static const QSet<QString> videos = {
+      QStringLiteral("avi"), QStringLiteral("mkv"), QStringLiteral("mov"),
+      QStringLiteral("mp4"), QStringLiteral("webm")};
+  if (videos.contains(suffix)) {
+    return QStringLiteral("Video");
+  }
+  static const QSet<QString> audio = {
+      QStringLiteral("flac"), QStringLiteral("m4a"),  QStringLiteral("mp3"),
+      QStringLiteral("ogg"),  QStringLiteral("opus"), QStringLiteral("wav")};
+  if (audio.contains(suffix)) {
+    return QStringLiteral("Audio");
+  }
+  return QStringLiteral("File");
+}
+
+// The link text the desktop's mediaDisplayLabel produces: the file's kind and
+// name, never the raw percent-encoded path.
+QString MediaDisplayLabel(const QString& path) {
+  return QStringLiteral("%1: %2").arg(MediaKindName(path), MediaFileName(path));
+}
+
+QString MediaAnchorHtml(const QString& path) {
+  return QStringLiteral(
+             "<a href=\"#media:%1\" style=\"color:#4C8DFF;"
+             "text-decoration:none;\">%2</a>")
+      .arg(QString::fromLatin1(QUrl::toPercentEncoding(path)),
+           EscapeHtml(MediaDisplayLabel(path)));
+}
+
+// Parses the `MEDIA:<value>` tag starting at `start` (its `M`). The value can
+// be quoted (`MEDIA:"/odd name.md"`, `MEDIA:'/a.md'`, ``MEDIA:`/a.md` ``,
+// quotes stripped) or bare; a bare unquoted path keeps interior spaces when it
+// ends on a known delivery extension, and sheds trailing sentence punctuation
+// that belongs to the prose. Returns the index just past the tag and writes the
+// path, or -1 when the text there is not a deliverable path.
+int MediaTagEnd(const QString& text, int start, QString* path) {
+  if (text.mid(start, 6) != QStringLiteral("MEDIA:")) {
+    return -1;
+  }
+  int cursor = start + 6;
+  while (cursor < text.size() && (text.at(cursor) == QLatin1Char(' ') ||
+                                  text.at(cursor) == QLatin1Char('\t'))) {
+    ++cursor;
+  }
+  if (cursor >= text.size()) {
+    return -1;
+  }
+  const QChar quote = text.at(cursor);
+  if (quote == QLatin1Char('"') || quote == QLatin1Char('\'') ||
+      quote == QLatin1Char('`')) {
+    const int close = text.indexOf(quote, cursor + 1);
+    if (close < 0) {
+      return -1;
+    }
+    const QString value = text.mid(cursor + 1, close - cursor - 1).trimmed();
+    if (!IsPlausibleMediaPath(value)) {
+      return -1;
+    }
+    if (path != nullptr) {
+      *path = value;
+    }
+    return close + 1;
+  }
+
+  int line_end = text.indexOf(QLatin1Char('\n'), cursor);
+  if (line_end < 0) {
+    line_end = static_cast<int>(text.size());
+  }
+  int end = -1;
+  const QChar first = text.at(cursor);
+  const bool anchored = first == QLatin1Char('/') ||
+                        (first == QLatin1Char('~') &&
+                         text.mid(cursor, 2) == QStringLiteral("~/")) ||
+                        (first.isLetter() && cursor + 2 < line_end &&
+                         (text.at(cursor + 1) == QLatin1Char(':') ||
+                          text.mid(cursor + 1, 2) == QStringLiteral(":\\") ||
+                          text.mid(cursor + 1, 2) == QStringLiteral(":/")));
+  if (anchored) {
+    for (int dot = cursor; dot < line_end && end < 0; ++dot) {
+      if (text.at(dot) != QLatin1Char('.')) {
+        continue;
+      }
+      for (const QString& extension : MediaDeliveryExtensions()) {
+        const int after = dot + 1 + static_cast<int>(extension.size());
+        if (after > line_end ||
+            text.mid(dot + 1, extension.size()).toLower() != extension) {
+          continue;
+        }
+        const QChar next =
+            after < text.size() ? text.at(after) : QChar(QLatin1Char('\0'));
+        const bool delimiter =
+            after >= line_end || next == QLatin1Char(' ') ||
+            next == QLatin1Char('\t') || next == QLatin1Char('\n') ||
+            next == QLatin1Char('`') || next == QLatin1Char('"') ||
+            next == QLatin1Char('\'') || next == QLatin1Char('*') ||
+            next == QLatin1Char('_') || next == QLatin1Char(',') ||
+            next == QLatin1Char(';') || next == QLatin1Char(':') ||
+            next == QLatin1Char(')') || next == QLatin1Char(']') ||
+            next == QLatin1Char('}') ||
+            text.mid(after, 6) == QStringLiteral("MEDIA:");
+        if (delimiter) {
+          end = after;
+        }
+        break;
+      }
+    }
+  }
+  if (end < 0) {
+    end = cursor;
+    while (end < text.size() && !text.at(end).isSpace() &&
+           text.at(end) != QLatin1Char('`') &&
+           text.at(end) != QLatin1Char('"')) {
+      ++end;
+    }
+  }
+  if (end <= cursor) {
+    return -1;
+  }
+  QString value = text.mid(cursor, end - cursor);
+  while (!value.isEmpty() &&
+         QStringLiteral(".,;:!?").contains(value.at(value.size() - 1))) {
+    const QString shorter = value.left(value.size() - 1);
+    if (!IsPlausibleMediaPath(shorter)) {
+      break;
+    }
+    value = shorter;
+    --end;
+  }
+  if (!IsPlausibleMediaPath(value)) {
+    return -1;
+  }
+  if (path != nullptr) {
+    *path = value;
+  }
+  return end;
+}
+
 }  // namespace
 
 QString InlineHtml(const QString& text) {
@@ -312,6 +539,16 @@ QString InlineHtml(const QString& text) {
     if (text.at(index) == '`') {
       const int end = text.indexOf('`', index + 1);
       if (end > index) {
+        // Replies often wrap the tag in inline code to keep the path tidy
+        // (`` `MEDIA:/a.png` ``). The desktop's renderMediaTags still delivers
+        // it as a link, so the code span is only taken when it is not a tag.
+        QString media_path;
+        if (text.mid(index + 1, 6) == QStringLiteral("MEDIA:") &&
+            MediaTagEnd(text, index + 1, &media_path) == end) {
+          html += MediaAnchorHtml(media_path);
+          index = end + 1;
+          continue;
+        }
         html += QStringLiteral(
             "<span style=\"font-family:'JetBrains Mono';"
             "font-size:12px;background-color:rgba(127,127,127,0.14);"
@@ -319,6 +556,22 @@ QString InlineHtml(const QString& text) {
         html += EscapeHtml(text.mid(index + 1, end - index - 1));
         html += QStringLiteral("</span>");
         index = end + 1;
+        continue;
+      }
+    }
+    // `MEDIA:<path>` is how a reply hands over a delivered file. Render the tag
+    // as a link to `#media:<encoded path>` (the desktop's renderMediaTags), so
+    // the file is one click away instead of raw tag text. The block text keeps
+    // the original tag, so copying the reply still yields what the agent wrote.
+    if (text.at(index) == QLatin1Char('M') &&
+        text.mid(index, 6) == QStringLiteral("MEDIA:") &&
+        (index == 0 || !(text.at(index - 1).isLetterOrNumber() ||
+                         text.at(index - 1) == QLatin1Char('_')))) {
+      QString media_path;
+      const int media_end = MediaTagEnd(text, index, &media_path);
+      if (media_end > index) {
+        html += MediaAnchorHtml(media_path);
+        index = media_end;
         continue;
       }
     }
@@ -752,6 +1005,24 @@ std::vector<MessageBlock> ParseMarkdown(const QString& text) {
     }
   }
   return blocks;
+}
+
+QString MediaPathFromHref(const QString& href) {
+  if (!href.startsWith(QStringLiteral("#media:"))) {
+    return {};
+  }
+  const QString encoded = href.mid(7);
+  if (encoded.isEmpty()) {
+    return {};
+  }
+  const QString path = QUrl::fromPercentEncoding(encoded.toUtf8());
+  if (path.isEmpty()) {
+    return {};
+  }
+  if (path.startsWith(QStringLiteral("~/"))) {
+    return QDir::homePath() + path.mid(1);
+  }
+  return path;
 }
 
 }  // namespace hermes::ui

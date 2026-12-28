@@ -176,6 +176,10 @@ class MainWindow : public QWidget {
   // rail width; expansion restores the last user width from native prefs.
   void SetSidebarCollapsed(bool collapsed);
   void SetRightRailEnabled(bool visible);
+  // Follow a link clicked in the transcript: a `MEDIA:` delivery link opens the
+  // file it names with the system default app; everything else goes to the
+  // default browser/mail client.
+  void OpenTranscriptUrl(const QString& url);
   void ApplyPaneLayout(bool restore_widths);
   void PersistPaneLayout();
   void OnPaneSplitterMoved();
