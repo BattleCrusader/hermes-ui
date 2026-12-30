@@ -5100,14 +5100,26 @@ void ProfileWorker::OnSocketEvent(const QString& type,
                                type.startsWith(QStringLiteral("tool."));
     if (live_activity) {
       std::lock_guard<std::mutex> lock(mutex_);
+      const bool was_running =
+          background_running_by_session_.value(stored_session, false);
       background_running_by_session_[stored_session] = true;
       background_completions_.remove(stored_session);
+      // Only the idle -> running flip changes what the sidebar shows; the
+      // streaming deltas that follow must not re-publish every frame.
+      if (!was_running) {
+        PublishLocked();
+      }
     } else if (type == QStringLiteral("session.info")) {
       std::lock_guard<std::mutex> lock(mutex_);
       const bool running = payload.value(QStringLiteral("running")).toBool();
+      const bool was_running =
+          background_running_by_session_.value(stored_session, false);
       background_running_by_session_[stored_session] = running;
       if (running) {
         background_completions_.remove(stored_session);
+      }
+      if (was_running != running) {
+        PublishLocked();
       }
     } else if (type == QStringLiteral("message.complete")) {
       const QString text = payload.value(QStringLiteral("text")).toString();
@@ -6549,9 +6561,15 @@ void ProfileWorker::RespondRequest(const QString& request_id,
         qUtf8Printable(method), static_cast<qint64>(result.size()));
 }
 
+void ProfileWorker::RefreshRunningSessionIdsLocked() {
+  state_.running_session_ids =
+      RunningSessionIds(state_, background_running_by_session_);
+}
+
 void ProfileWorker::PublishLocked() {
   StallMonitor::Activity activity(QStringLiteral("publish snapshot"));
   ++state_.revision;
+  RefreshRunningSessionIdsLocked();
   published_ = std::make_shared<ProfileSnapshot>(state_);
   last_publish_ms_ = QDateTime::currentMSecsSinceEpoch();
   cache_dirty_ = true;

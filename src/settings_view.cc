@@ -749,6 +749,7 @@ void SettingsView::PublishPreferences() {
       "appearance.window_opacity",
       "appearance.animations",
       "appearance.code_scale",
+      "appearance.large_paste_threshold",
   };
   QString appearance;
   for (const char* key : kAppearanceKeys) {

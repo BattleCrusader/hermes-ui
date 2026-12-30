@@ -3932,6 +3932,9 @@ void MainWindow::ApplyAppearancePreferences() {
   if (sidebar_ != nullptr) {
     sidebar_->SetSessionDensity(appearance_.session_density);
   }
+  if (composer_ != nullptr) {
+    composer_->SetLargePasteThreshold(appearance_.large_paste_threshold);
+  }
   if (chat_view_ != nullptr) {
     chat_view_->SetContentMaxWidth(appearance_.message_width);
     chat_view_->SetShowTimestamps(appearance_.show_timestamps);
@@ -4228,7 +4231,8 @@ void MainWindow::UpdateSidebarChips() {
     const bool streaming = snapshot && !snapshot->messages.empty() &&
                            (snapshot->messages.back().streaming ||
                             snapshot->messages.back().reasoning_streaming);
-    chip.running = snapshot && (snapshot->running || streaming);
+    chip.running = snapshot && (snapshot->running || streaming ||
+                                !snapshot->running_session_ids.isEmpty());
     running_signature.append(chip.running ? QLatin1Char('1')
                                           : QLatin1Char('0'));
     unread_sum += chip.unread;
@@ -6384,13 +6388,19 @@ void MainWindow::ApplyRunIndicators(const ProfileSnapshot& snapshot) {
   }
   SyncComposerQueueBadge();
   const bool running = snapshot.running || selected_streaming;
-  QString running_session_id;
-  if (snapshot.running && !snapshot.running_session_id.isEmpty()) {
-    running_session_id = snapshot.running_session_id;
-  } else if (running) {
-    running_session_id = snapshot.selected_session_id;
+  // Light every session with a live turn in this profile, not only the one the
+  // UI is attached to: the worker's background chats stay lit on their own
+  // session row and on their project row wherever the user is looking.
+  QStringList running_session_ids = snapshot.running_session_ids;
+  const QString current_session =
+      snapshot.running && !snapshot.running_session_id.isEmpty()
+          ? snapshot.running_session_id
+          : (running ? snapshot.selected_session_id : QString());
+  if (!current_session.isEmpty() &&
+      !running_session_ids.contains(current_session)) {
+    running_session_ids.append(current_session);
   }
-  sidebar_->SetRunning(running, running_session_id);
+  sidebar_->SetRunningSessions(running_session_ids);
   status_bar_->SetWorkState(selected_running, started,
                             PendingQueueCount(snapshot));
   // A Stop settles in the worker without a gateway event, so the work timer

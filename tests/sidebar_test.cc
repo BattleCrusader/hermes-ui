@@ -51,6 +51,7 @@ class SidebarTest : public QObject {
   void activityPulseTracksBackgroundSession();
   void activityPulseTracksBackgroundProfile();
   void activityPulseTracksBackgroundProject();
+  void activityPulseLightsEveryActiveProjectAndSession();
   void sessionRowSelectsSession();
   void projectRowsScopeSessionsAndAdd();
   void scopedProjectKeepsNewLocalChatVisible();
@@ -504,6 +505,103 @@ void SidebarTest::activityPulseTracksBackgroundProject() {
   // The project bullet aggregates the busy session even when the project
   // itself is not the active scope.
   QVERIFY(before.pixelColor(sample) != after.pixelColor(sample));
+}
+
+void SidebarTest::activityPulseLightsEveryActiveProjectAndSession() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::Sidebar sidebar(theme);
+  sidebar.resize(theme.sidebar_width, 900);
+  sidebar.show();
+
+  hermes::ui::ProfileSnapshot snapshot = SnapshotWithSessions();
+  snapshot.selected_session_id = QStringLiteral("s1");
+  snapshot.sessions[0].title.clear();
+  snapshot.sessions[1].title.clear();
+  sidebar.SetSnapshot(snapshot);
+
+  hermes::ui::ProjectNode first;
+  first.id = QStringLiteral("p1");
+  first.label = QStringLiteral("First");
+  first.session_count = 1;
+  first.session_ids = {QStringLiteral("s0")};
+  hermes::ui::ProjectNode second;
+  second.id = QStringLiteral("p2");
+  second.label = QStringLiteral("Second");
+  second.session_count = 1;
+  second.session_ids = {QStringLiteral("s1")};
+  sidebar.SetProjects({first, second}, hermes::ui::AllProjectsId(), QString(),
+                      true);
+  QCoreApplication::processEvents();
+
+  QHash<QString, QRectF> rows;
+  for (const hermes::ui::ClickTarget& target : sidebar.ClickTargets()) {
+    if (target.name.startsWith(QStringLiteral("sidebar:project:")) ||
+        target.name.startsWith(QStringLiteral("sidebar:session:"))) {
+      rows.insert(target.name, target.rect);
+    }
+  }
+  QVERIFY(rows.contains(QStringLiteral("sidebar:project:p1")));
+  QVERIFY(rows.contains(QStringLiteral("sidebar:project:p2")));
+  QVERIFY(rows.contains(QStringLiteral("sidebar:session:s0")));
+  QVERIFY(rows.contains(QStringLiteral("sidebar:session:s1")));
+
+  const auto row_changed = [](const QImage& before, const QImage& after,
+                              const QRectF& rect) {
+    const qreal dpr = after.devicePixelRatio();
+    const QRect sample =
+        QRect(qRound(rect.left() * dpr), qRound(rect.top() * dpr),
+              qRound(rect.width() * dpr), qRound(rect.height() * dpr))
+            .intersected(after.rect());
+    for (int y = sample.top(); y <= sample.bottom(); ++y) {
+      for (int x = sample.left(); x <= sample.right(); ++x) {
+        if (before.pixelColor(x, y) != after.pixelColor(x, y)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Two chats running at once, only one of them selected: both session rows
+  // and both owning project rows light up, not just the selected ones.
+  const QImage idle = sidebar.grab().toImage();
+  sidebar.SetRunningSessions({QStringLiteral("s0"), QStringLiteral("s1")});
+  sidebar.repaint();
+  QCoreApplication::processEvents();
+  const QImage busy = sidebar.grab().toImage();
+  QVERIFY(row_changed(idle, busy,
+                      rows.value(QStringLiteral("sidebar:session:s0"))));
+  QVERIFY(row_changed(idle, busy,
+                      rows.value(QStringLiteral("sidebar:session:s1"))));
+  QVERIFY(row_changed(idle, busy,
+                      rows.value(QStringLiteral("sidebar:project:p1"))));
+  QVERIFY(row_changed(idle, busy,
+                      rows.value(QStringLiteral("sidebar:project:p2"))));
+
+  // Scope the sidebar to p1: p2's session row is gone, but p2 itself stays
+  // lit because its chat is still running while the user looks elsewhere.
+  sidebar.SetProjects({first, second}, QStringLiteral("p1"), QString(), true);
+  sidebar.SetSnapshot(snapshot);
+  sidebar.repaint();
+  QCoreApplication::processEvents();
+  const QImage scoped_idle = [&]() {
+    sidebar.SetRunningSessions({});
+    sidebar.repaint();
+    QCoreApplication::processEvents();
+    return sidebar.grab().toImage();
+  }();
+  sidebar.SetRunningSessions({QStringLiteral("s0"), QStringLiteral("s1")});
+  sidebar.repaint();
+  QCoreApplication::processEvents();
+  const QImage scoped_busy = sidebar.grab().toImage();
+  QRectF p2_row;
+  for (const hermes::ui::ClickTarget& target : sidebar.ClickTargets()) {
+    if (target.name == QStringLiteral("sidebar:project:p2")) {
+      p2_row = target.rect;
+    }
+  }
+  QVERIFY(!p2_row.isNull());
+  QVERIFY(row_changed(scoped_idle, scoped_busy, p2_row));
 }
 
 void SidebarTest::sessionRowSelectsSession() {

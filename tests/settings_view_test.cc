@@ -4296,6 +4296,7 @@ void SettingsViewTest::appearancePagePersistsDisplayPreferences() {
       QStringLiteral("appearance.window_opacity"),
       QStringLiteral("appearance.animations"),
       QStringLiteral("appearance.code_scale"),
+      QStringLiteral("appearance.large_paste_threshold"),
   };
   for (const QString& key : keys) {
     hermes::ui::SetNativePref(key, QString());
@@ -4334,6 +4335,8 @@ void SettingsViewTest::appearancePagePersistsDisplayPreferences() {
       view.findChild<QSlider*>(QStringLiteral("appearanceUserBubble"));
   auto* opacity =
       view.findChild<QSlider*>(QStringLiteral("appearanceWindowOpacity"));
+  auto* paste_threshold = view.findChild<QSpinBox*>(
+      QStringLiteral("appearanceLargePasteThreshold"));
   QVERIFY(density != nullptr);
   QVERIFY(width != nullptr);
   QVERIFY(timestamps != nullptr);
@@ -4346,6 +4349,8 @@ void SettingsViewTest::appearancePagePersistsDisplayPreferences() {
   QVERIFY(mono_font != nullptr);
   QVERIFY(bubble != nullptr);
   QVERIFY(opacity != nullptr);
+  QVERIFY(paste_threshold != nullptr);
+  QCOMPARE(paste_threshold->value(), 10000);
 
   // Native defaults preserve the old behaviour.
   QCOMPARE(density->currentData().toString(), QStringLiteral("compact"));
@@ -4403,7 +4408,11 @@ void SettingsViewTest::appearancePagePersistsDisplayPreferences() {
   opacity->setValue(82);
   QCOMPARE(hermes::ui::NativePref(QStringLiteral("appearance.window_opacity")),
            QStringLiteral("82"));
-  QVERIFY(appearance_changes >= 11);
+  paste_threshold->setValue(2500);
+  QCOMPARE(hermes::ui::NativePref(
+               QStringLiteral("appearance.large_paste_threshold")),
+           QStringLiteral("2500"));
+  QVERIFY(appearance_changes >= 12);
 
   for (const QString& key : keys) {
     hermes::ui::SetNativePref(key, QString());

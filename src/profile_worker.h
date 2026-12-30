@@ -336,6 +336,10 @@ class ProfileWorker : public QObject {
                          const QString& admission_id, bool response_previewed);
   void PublishLocked();
   void MaybePublishLocked();
+  // Recompute `state_.running_session_ids`: the selected chat's live turn plus
+  // every background chat the gateway is still producing for. Called under
+  // mutex_ from PublishLocked so the sidebar always sees the full set.
+  void RefreshRunningSessionIdsLocked();
   // Arm the stop deadline for the chat on screen. Caller holds mutex_.
   void note_stop_pending_locked();
   void PublishError(const QString& error, bool ends_turn = false);

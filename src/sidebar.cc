@@ -443,48 +443,50 @@ std::vector<ClickTarget> Sidebar::ClickTargets() {
 void Sidebar::SetRunning(bool running, const QString& session_id) {
   const QString next_id =
       session_id.isEmpty() && running ? selected_session_id_ : session_id;
-  if (running_ == running && running_session_id_ == next_id) {
+  SetRunningSessions(running && !next_id.isEmpty() ? QStringList{next_id}
+                                                   : QStringList());
+}
+
+void Sidebar::SetRunningSessions(const QStringList& session_ids) {
+  QStringList clean;
+  for (const QString& id : session_ids) {
+    if (!id.isEmpty() && !clean.contains(id)) {
+      clean.append(id);
+    }
+  }
+  if (clean == running_sessions_) {
     return;
   }
-  running_ = running;
-  running_session_id_ = running ? next_id : QString();
+  running_sessions_ = clean;
   SyncPulseTimer();
 }
 
 bool Sidebar::SessionRunning(const QString& session_id) const {
-  if (!running_ || session_id.isEmpty()) {
-    return false;
-  }
-  const QString running_id = running_session_id_.isEmpty()
-                                 ? snapshot_.selected_session_id
-                                 : running_session_id_;
-  return !running_id.isEmpty() && session_id == running_id;
+  return !session_id.isEmpty() && running_sessions_.contains(session_id);
 }
 
 bool Sidebar::ProjectRunning(const ProjectNode& node) const {
-  if (!running_) {
+  if (running_sessions_.isEmpty()) {
     return false;
   }
-  const QString running_id = running_session_id_.isEmpty()
-                                 ? snapshot_.selected_session_id
-                                 : running_session_id_;
-  if (running_id.isEmpty()) {
-    return false;
-  }
-  if (node.session_ids.contains(running_id)) {
-    return true;
+  for (const QString& running_id : running_sessions_) {
+    if (node.session_ids.contains(running_id)) {
+      return true;
+    }
   }
   // A freshly created or locally tagged chat may not be in the cached tree
   // yet. SessionSummary carries the backend project id, so use it as the
   // fallback rather than dropping the project-level activity indicator.
   for (const SessionSummary& session : snapshot_.sessions) {
-    if (session.id != running_id) {
+    if (!running_sessions_.contains(session.id)) {
       continue;
     }
     if (node.is_no_project) {
       return session.project_id.isEmpty();
     }
-    return session.project_id == node.id;
+    if (session.project_id == node.id) {
+      return true;
+    }
   }
   return false;
 }
@@ -507,7 +509,7 @@ void Sidebar::SyncPulseTimer() {
       update();
     });
   }
-  const bool active = running_ || AnyChipRunning();
+  const bool active = !running_sessions_.isEmpty() || AnyChipRunning();
   if (active) {
     if (!pulse_timer_->isActive()) {
       pulse_timer_->start();
@@ -1130,7 +1132,8 @@ void Sidebar::paintEvent(QPaintEvent* event) {
                           : (node != nullptr ? node->session_count : 0);
     const bool active = !all && row.id == active_project_id_;
     const bool project_running =
-        all ? running_ : (node != nullptr && ProjectRunning(*node));
+        all ? !running_sessions_.isEmpty()
+            : (node != nullptr && ProjectRunning(*node));
     qreal icon_left = row.rect.left() + 8;
     qreal label_left = row.rect.left() + 28;
     if (!all) {

@@ -92,6 +92,11 @@ class Composer : public QWidget {
   void Clear();
   // Inserts a reference to a staged upload so the next prompt names the file.
   void AddAttachment(const QString& name, const QString& path);
+  // A plain-text paste longer than this many characters is written to a temp
+  // `.txt` and attached to the chat instead of flooding the editor (the
+  // desktop's LARGE_PASTE_ATTACHMENT_THRESHOLD policy). 0 keeps every paste
+  // inline.
+  void SetLargePasteThreshold(int characters);
   // Native test seam for the overflow drawer (clicking the painted +N chip).
   QMenu* ShowAttachmentDrawerForTest();
   QStringList AttachmentPaths() const;
@@ -204,6 +209,9 @@ class Composer : public QWidget {
   void LayoutEditor();
   void UpdateEditorHeight();
   void ResetEditorHeight();
+  // Save an oversized paste to a temp file and add it as an attachment chip.
+  // False leaves the paste inline (below the threshold or the write failed).
+  bool AttachLargePaste(const QString& text);
 
   Theme theme_;
   QTextEdit* editor_ = nullptr;
@@ -215,6 +223,7 @@ class Composer : public QWidget {
   // the window.
   int EditorMaxHeight() const;
   int editor_height_ = 40;
+  int large_paste_threshold_ = 10000;
   bool editor_scrolls_ = false;
   bool height_syncing_ = false;
   QPushButton* model_button_ = nullptr;

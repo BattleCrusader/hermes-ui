@@ -130,6 +130,7 @@ class PreferencesTest : public QObject {
   void composerControlsExposeTheSameRoute();
   void composerStretchesAndGrowsWithMultilineInput();
   void composerCapsHeightAndScrollsLongPrompt();
+  void composerLargePasteBecomesTempAttachment();
   void composerHistoryBrowsesAndRestoresDraft();
   void composerHistorySkipsControlFramesAndUnwrapsSteers();
   void composerTokenMeterFormatsContextUsage();
@@ -151,6 +152,7 @@ class PreferencesTest : public QObject {
   void cancelledTurnTailIsDiscarded();
   void completionTransitionFollowsItsSession();
   void backgroundTurnCompletionQueuesOneNoticePerTurn();
+  void runningSessionIdsIncludeBackgroundTurns();
   void subagentEventsBuildALiveDelegationTree();
   void audioDataUrlDecodesSpeechAndRejectsJunk();
   void attachmentAttachRpcMatchesMediaType();
@@ -183,6 +185,7 @@ class PreferencesTest : public QObject {
   void projectAppearanceParsesColorsIconsAndFiltersDismissedAutos();
   void uiCacheRoundTripsSessionsAndProjects();
   void inputDraftsSurviveRestartAndClearWhenEmptied();
+  void inputDraftsSurviveWidgetDestruction();
   void inputDraftsSkipSearchPasswordsAndReadOnlyFields();
   void composerDraftSignalOnlyTracksUserEdits();
   void profileSelectionFallsBackWhenSavedNameIsGone();
@@ -516,6 +519,56 @@ void PreferencesTest::composerCapsHeightAndScrollsLongPrompt() {
   QCOMPARE(composer->height(), default_composer_height);
   QVERIFY(!editor->verticalScrollBar()->isVisible());
   QCOMPARE(editor->verticalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+}
+
+void PreferencesTest::composerLargePasteBecomesTempAttachment() {
+  hermes::ui::Theme theme = hermes::ui::Theme::Light();
+  hermes::ui::Composer composer(theme);
+  composer.resize(900, composer.height());
+  composer.show();
+  QCoreApplication::processEvents();
+  composer.SetLargePasteThreshold(100);
+  auto* editor =
+      composer.findChild<QTextEdit*>(QStringLiteral("composerEditor"));
+  QVERIFY(editor != nullptr);
+
+  // Over the threshold: the paste becomes a temp `.txt` attachment and the
+  // editor stays clean.
+  QString big;
+  for (int i = 0; i < 40; ++i) {
+    big += QStringLiteral("pasted line %1\n").arg(i);
+  }
+  QGuiApplication::clipboard()->setText(big);
+  editor->paste();
+  QCoreApplication::processEvents();
+  QCOMPARE(composer.Text(), QString());
+  const QStringList paths = composer.AttachmentPaths();
+  QCOMPARE(paths.size(), 1);
+  const QString path = paths.front();
+  QVERIFY2(path.startsWith(QDir::tempPath()), qPrintable(path));
+  QVERIFY2(path.endsWith(QStringLiteral(".txt")), qPrintable(path));
+  QFile saved(path);
+  QVERIFY(saved.open(QIODevice::ReadOnly));
+  QCOMPARE(QString::fromUtf8(saved.readAll()), big.trimmed());
+  saved.close();
+  QFile::remove(path);
+
+  // Under the threshold the paste stays inline in the editor.
+  QGuiApplication::clipboard()->setText(QStringLiteral("short inline paste"));
+  editor->paste();
+  QCoreApplication::processEvents();
+  QCOMPARE(composer.Text(), QStringLiteral("short inline paste"));
+  QCOMPARE(composer.AttachmentPaths().size(), 1);
+
+  // Threshold 0 disables the conversion entirely.
+  composer.Clear();
+  composer.SetLargePasteThreshold(0);
+  QGuiApplication::clipboard()->setText(big);
+  editor->paste();
+  QCoreApplication::processEvents();
+  // QTextEdit keeps the trailing paragraph the clipboard text ends on.
+  QCOMPARE(composer.Text().trimmed(), big.trimmed());
+  QCOMPARE(composer.AttachmentPaths().size(), 0);
 }
 
 void PreferencesTest::composerHistoryBrowsesAndRestoresDraft() {
@@ -4093,6 +4146,67 @@ void PreferencesTest::inputDraftsSurviveRestartAndClearWhenEmptied() {
   }
 }
 
+void PreferencesTest::inputDraftsSurviveWidgetDestruction() {
+  QTemporaryDir dir;
+  QVERIFY(dir.isValid());
+  const QByteArray old_cache = qgetenv("HERMES_UI_CACHE");
+  qputenv("HERMES_UI_CACHE", dir.path().toUtf8());
+  hermes::ui::ResetInputDraftCacheForTest();
+  hermes::ui::InstallInputDraftCache();
+
+  // A focused, edited field inside a nested widget that is torn down (a
+  // dialog closing, a page rebuilding): QWidget's destructor calls
+  // clearFocus(), which fires FocusOut through the application event filters
+  // while the tree is half-destroyed — the parent's children list has null
+  // slots and the field's subclass (its vptr) is already gone.
+  {
+    QWidget window;
+    window.setObjectName(QStringLiteral("draftDestroyWindow"));
+    auto* dialog = new QDialog(&window);
+    dialog->setObjectName(QStringLiteral("draftDestroyDialog"));
+    auto* line = new QLineEdit(dialog);
+    line->setObjectName(QStringLiteral("draftDestroyLine"));
+    window.resize(260, 90);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.raise();
+    window.activateWindow();
+    QTRY_VERIFY(QTest::qWaitForWindowActive(&window));
+    dialog->show();
+    line->setFocus();
+    QTRY_VERIFY(line->hasFocus());
+    QTest::keyClicks(line, QStringLiteral("half-written answer"));
+    QCOMPARE(line->text(), QStringLiteral("half-written answer"));
+  }
+
+  // The draft the field held must still be there for the next dialog, not
+  // wiped by a capture that read an empty, already-destroyed field.
+  {
+    QWidget window;
+    window.setObjectName(QStringLiteral("draftDestroyWindow"));
+    auto* dialog = new QDialog(&window);
+    dialog->setObjectName(QStringLiteral("draftDestroyDialog"));
+    auto* line = new QLineEdit(dialog);
+    line->setObjectName(QStringLiteral("draftDestroyLine"));
+    window.resize(260, 90);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.raise();
+    window.activateWindow();
+    QTRY_VERIFY(QTest::qWaitForWindowActive(&window));
+    dialog->show();
+    line->setFocus();
+    QTRY_COMPARE(line->text(), QStringLiteral("half-written answer"));
+  }
+
+  hermes::ui::ResetInputDraftCacheForTest();
+  if (old_cache.isEmpty()) {
+    qunsetenv("HERMES_UI_CACHE");
+  } else {
+    qputenv("HERMES_UI_CACHE", old_cache);
+  }
+}
+
 void PreferencesTest::inputDraftsSkipSearchPasswordsAndReadOnlyFields() {
   QTemporaryDir dir;
   QVERIFY(dir.isValid());
@@ -5490,6 +5604,41 @@ void PreferencesTest::completionTransitionFollowsItsSession() {
   // Missing ids are handled by the selected-session stream itself.
   QVERIFY(RunningClaimMatchesSelectedSession(QString(), QStringLiteral("a")));
   QVERIFY(RunningClaimMatchesSelectedSession(QStringLiteral("a"), QString()));
+}
+
+void PreferencesTest::runningSessionIdsIncludeBackgroundTurns() {
+  hermes::ui::ProfileSnapshot snapshot;
+  snapshot.selected_session_id = QStringLiteral("session-b");
+  snapshot.running = true;
+  snapshot.running_session_id = QStringLiteral("session-b");
+  QHash<QString, bool> background;
+  background.insert(QStringLiteral("session-a"), true);
+  background.insert(QStringLiteral("session-c"), false);
+  QCOMPARE(
+      hermes::ui::RunningSessionIds(snapshot, background),
+      (QStringList{QStringLiteral("session-b"), QStringLiteral("session-a")}));
+
+  // The selected chat's turn runs while the user looks at another chat: the
+  // claim names the working session, not the selected one.
+  snapshot.selected_session_id = QStringLiteral("session-b");
+  snapshot.running_session_id = QStringLiteral("session-a");
+  QCOMPARE(hermes::ui::RunningSessionIds(snapshot, {}),
+           QStringList{QStringLiteral("session-a")});
+
+  // A late `session.info running:false` must not hide a still-streaming
+  // selected chat.
+  snapshot.running = false;
+  snapshot.running_session_id.clear();
+  snapshot.messages.push_back(hermes::ui::ChatMessage{});
+  snapshot.messages.back().streaming = true;
+  QCOMPARE(
+      hermes::ui::RunningSessionIds(snapshot, background),
+      (QStringList{QStringLiteral("session-b"), QStringLiteral("session-a")}));
+
+  // Only background chats producing: just those, never the idle selection.
+  snapshot.messages.clear();
+  QCOMPARE(hermes::ui::RunningSessionIds(snapshot, background),
+           QStringList{QStringLiteral("session-a")});
 }
 
 void PreferencesTest::backgroundTurnCompletionQueuesOneNoticePerTurn() {

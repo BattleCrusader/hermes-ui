@@ -9240,6 +9240,29 @@ QWidget* AppearancePage(const PageContext& context, QWidget* parent) {
                    });
   width_row.layout->addWidget(width);
 
+  Row paste_row = AddRow(
+      page, layout, QStringLiteral("Large pastes become attachments"),
+      QStringLiteral("A pasted text longer than this many characters is "
+                     "written to a temp file and attached to the chat "
+                     "instead of filling the composer. 0 keeps every paste "
+                     "inline."));
+  auto* paste_threshold = new QSpinBox(paste_row.widget);
+  paste_threshold->setObjectName(
+      QStringLiteral("appearanceLargePasteThreshold"));
+  paste_threshold->setRange(0, 10000000);
+  paste_threshold->setSingleStep(1000);
+  paste_threshold->setSuffix(QStringLiteral(" chars"));
+  paste_threshold->setSpecialValueText(QStringLiteral("Off"));
+  const QString stored_paste = read("appearance.large_paste_threshold");
+  paste_threshold->setValue(
+      stored_paste.trimmed().isEmpty() ? 10000 : stored_paste.toInt());
+  QObject::connect(paste_threshold, QOverload<int>::of(&QSpinBox::valueChanged),
+                   paste_threshold, [save](int value) {
+                     save("appearance.large_paste_threshold",
+                          QString::number(value));
+                   });
+  paste_row.layout->addWidget(paste_threshold);
+
   Row timestamps_row =
       AddRow(page, layout, QStringLiteral("Message timestamps"),
              QStringLiteral("Show the time beside assistant names."));

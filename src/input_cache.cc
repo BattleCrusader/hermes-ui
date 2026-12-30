@@ -54,7 +54,12 @@ QString WidgetSegment(QWidget* widget) {
   if (parent != nullptr) {
     const QString class_name = ClassName(widget);
     for (QObject* child : parent->children()) {
-      if (child->isWidgetType() && ClassName(child) == class_name) {
+      // QObjectPrivate::deleteChildren() nulls each slot before deleting the
+      // child, so a parent mid-teardown hands out a list with null entries.
+      if (child == nullptr || !child->isWidgetType()) {
+        continue;
+      }
+      if (ClassName(child) == class_name) {
         ++count;
         if (child == widget) {
           ordinal = count;
@@ -125,8 +130,7 @@ bool IsEligible(QWidget* widget) {
     return false;
   }
   if (auto* line = qobject_cast<QLineEdit*>(widget)) {
-    return !line->isReadOnly() &&
-           line->echoMode() == QLineEdit::Normal &&
+    return !line->isReadOnly() && line->echoMode() == QLineEdit::Normal &&
            (line->inputMethodHints() & Qt::ImhHiddenText) == 0;
   }
   if (auto* plain = qobject_cast<QPlainTextEdit*>(widget)) {
@@ -373,8 +377,7 @@ class InputDraftStore : public QObject {
         continue;
       }
       QJsonParseError error;
-      const QJsonDocument document =
-          QJsonDocument::fromJson(line, &error);
+      const QJsonDocument document = QJsonDocument::fromJson(line, &error);
       if (error.error != QJsonParseError::NoError || !document.isArray()) {
         continue;
       }
@@ -439,6 +442,14 @@ class InputDraftStore : public QObject {
   }
 
   void Capture(QWidget* widget) {
+    // QWidget's destructor calls clearFocus(), which fires FocusOut while the
+    // widget's own subclass is already gone (its vptr is QWidget's) and its
+    // parent's children list is mid-delete. Capturing then reads an empty
+    // field and would overwrite the real draft with nothing; an ineligible
+    // widget is nothing to capture.
+    if (!IsEligible(widget)) {
+      return;
+    }
     if (!watched_.contains(widget) || !edited_.contains(widget)) {
       return;
     }
@@ -514,9 +525,7 @@ void ResetInputDraftCacheForTest() {
   store = nullptr;
 }
 
-QString CachedInputDraft(const QString& key) {
-  return Store()->Value(key);
-}
+QString CachedInputDraft(const QString& key) { return Store()->Value(key); }
 
 void CacheInputDraft(const QString& key, const QString& text) {
   Store()->Store(key, text);

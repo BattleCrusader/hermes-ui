@@ -36,6 +36,9 @@ struct AppearancePreferences {
   int window_opacity = 100;
   bool animations = true;
   double code_scale = 1.0;
+  // Characters past which a plain-text paste becomes a temp-file attachment.
+  // 0 disables the conversion (every paste stays inline).
+  int large_paste_threshold = 10000;
 };
 
 inline bool AppearanceBool(const QString& value, bool fallback) {
@@ -126,6 +129,11 @@ inline AppearancePreferences LoadAppearancePreferences(
   const double code_scale = read("appearance.code_scale").toDouble();
   if (code_scale > 0.0) {
     prefs.code_scale = AppearanceClamp(code_scale, 0.8, 1.5);
+  }
+  const QString paste_threshold = read("appearance.large_paste_threshold");
+  if (!paste_threshold.trimmed().isEmpty()) {
+    prefs.large_paste_threshold =
+        std::clamp(paste_threshold.toInt(), 0, 10000000);
   }
   return prefs;
 }

@@ -50,6 +50,10 @@ class Sidebar : public QWidget {
   // The session id is the turn that is actually busy; it may belong to a chat
   // other than the selected one. An empty id falls back to the selected chat.
   void SetRunning(bool running, const QString& session_id = QString());
+  // Every session with a live turn in this profile, selected or background.
+  // Each one gets the activity dot on its own row, and every project that owns
+  // one gets the dot on its project row, whatever scope or selection is shown.
+  void SetRunningSessions(const QStringList& session_ids);
   // Backend-authoritative project tree. `scope_id` is either AllProjectsId()
   // or one project id from the tree; session filtering uses the node's
   // sessionIds, never a client-side membership guess.
@@ -168,8 +172,7 @@ class Sidebar : public QWidget {
   int second_section_y_ = -1;
   int session_scroll_ = 0;
   bool show_archived_ = false;
-  bool running_ = false;
-  QString running_session_id_;
+  QStringList running_sessions_;
   int pulse_ = 0;
   QTimer* pulse_timer_ = nullptr;
   int session_scroll_max_ = 0;

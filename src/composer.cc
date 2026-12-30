@@ -27,6 +27,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTextBlock>
@@ -121,6 +122,38 @@ SlashPrefix SlashPrefixAtCursor(const QTextDocument* document,
   return result;
 }
 
+QString PasteSizeLabel(qsizetype bytes) {
+  if (bytes < 1024) {
+    return QStringLiteral("%1 B").arg(bytes);
+  }
+  if (bytes < 1024 * 1024) {
+    return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+  }
+  return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+}
+
+// Every paste route (Cmd+V, Shift+Insert, the context menu, middle click)
+// ends in insertFromMimeData, so one override catches an oversized paste
+// wherever it came from.
+class ComposerEditor : public QTextEdit {
+ public:
+  explicit ComposerEditor(QWidget* parent) : QTextEdit(parent) {}
+
+  std::function<bool(const QString&)> on_large_paste;
+
+ protected:
+  void insertFromMimeData(const QMimeData* source) override {
+    if (source != nullptr && on_large_paste && source->hasText() &&
+        !source->hasUrls() && !source->hasImage()) {
+      const QString text = source->text();
+      if (!text.trimmed().isEmpty() && on_large_paste(text)) {
+        return;
+      }
+    }
+    QTextEdit::insertFromMimeData(source);
+  }
+};
+
 }  // namespace
 
 Composer::Composer(const Theme& theme, QWidget* parent)
@@ -129,7 +162,11 @@ Composer::Composer(const Theme& theme, QWidget* parent)
   setFixedHeight(kComposerHeight);
   setMouseTracking(true);
   setAcceptDrops(true);
-  editor_ = new QTextEdit(this);
+  auto* editor = new ComposerEditor(this);
+  editor->on_large_paste = [this](const QString& text) {
+    return AttachLargePaste(text);
+  };
+  editor_ = editor;
   editor_->setObjectName(QStringLiteral("composerEditor"));
   // The shell stores this editor under a profile + session key; generic
   // widget-path caching would let one chat's draft leak into another.
@@ -1809,6 +1846,38 @@ void Composer::AddAttachment(const QString& name, const QString& path) {
   }
   attachments_.emplace_back(name, path);
   update();
+}
+
+void Composer::SetLargePasteThreshold(int characters) {
+  large_paste_threshold_ = std::max(0, characters);
+}
+
+bool Composer::AttachLargePaste(const QString& pasted) {
+  if (large_paste_threshold_ <= 0) {
+    return false;
+  }
+  const QString text = pasted.trimmed();
+  if (text.size() <= large_paste_threshold_) {
+    return false;
+  }
+  const QString path =
+      QDir::tempPath() +
+      QStringLiteral("/hermes-paste-%1.txt")
+          .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+  QSaveFile file(path);
+  if (!file.open(QIODevice::WriteOnly)) {
+    return false;
+  }
+  const QByteArray bytes = text.toUtf8();
+  if (file.write(bytes) != bytes.size() || !file.commit()) {
+    return false;
+  }
+  // The desktop's chip label for a converted paste; the file rides the normal
+  // attachment pipeline (file.attach on send), so the model reads it as a file.
+  AddAttachment(
+      QStringLiteral("Pasted content (%1)").arg(PasteSizeLabel(bytes.size())),
+      path);
+  return true;
 }
 
 QStringList Composer::AttachmentPaths() const {

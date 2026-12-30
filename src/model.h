@@ -395,6 +395,12 @@ struct ProfileSnapshot {
   // can keep working while the UI views another chat; the composer only shows
   // "generating" when this matches the selected session.
   QString running_session_id;
+  // Every stored session id with a live turn in this profile right now: the
+  // selected chat's turn plus background chats the gateway keeps producing for
+  // (their events arrive on the profile's connection too). The sidebar lights
+  // all of them — every session row and every project that owns one — no
+  // matter which project or chat is on screen.
+  QStringList running_session_ids;
   int unread = 0;
   int today_count = 0;
   int revision = 0;
@@ -518,6 +524,35 @@ inline bool SelectedTurnRunning(const ProfileSnapshot& snapshot) {
   return (snapshot.running || streaming) &&
          (snapshot.running_session_id.isEmpty() ||
           snapshot.running_session_id == snapshot.selected_session_id);
+}
+
+// Every session id with a live turn in this profile: the selected chat's turn
+// plus the background chats the gateway keeps producing for (tracked in the
+// worker's `background_running_by_session_` map). The sidebar lights all of
+// them, so activity stays visible whichever chat or project is on screen.
+inline QStringList RunningSessionIds(const ProfileSnapshot& snapshot,
+                                     const QHash<QString, bool>& background) {
+  QStringList ids;
+  if (snapshot.running) {
+    const QString current = snapshot.running_session_id.isEmpty()
+                                ? snapshot.selected_session_id
+                                : snapshot.running_session_id;
+    if (!current.isEmpty()) {
+      ids.append(current);
+    }
+  } else if (!snapshot.messages.empty() &&
+             (snapshot.messages.back().streaming ||
+              snapshot.messages.back().reasoning_streaming)) {
+    if (!snapshot.selected_session_id.isEmpty()) {
+      ids.append(snapshot.selected_session_id);
+    }
+  }
+  for (auto it = background.constBegin(); it != background.constEnd(); ++it) {
+    if (it.value() && !it.key().isEmpty() && !ids.contains(it.key())) {
+      ids.append(it.key());
+    }
+  }
+  return ids;
 }
 
 }  // namespace hermes::ui
